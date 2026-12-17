@@ -25,13 +25,29 @@ export interface StorageEnv {
   OBJECTS: R2Bucket;
 }
 
+const verifiedTablesCache = new WeakMap<D1Database, Map<number, number>>();
+const SCHEMA_CACHE_TTL_MS = 30_000;
+
 async function hasTables(db: D1Database, required: string[]) {
+  const now = Date.now();
+  let perDb = verifiedTablesCache.get(db);
+  const cachedUntil = perDb?.get(required.length) ?? 0;
+  if (cachedUntil > now) return true;
+
   const row = await db
     .prepare(`SELECT count(*) AS n FROM sqlite_schema
       WHERE type = 'table' AND name IN (${required.map(() => "?").join(",")})`)
     .bind(...required)
     .first<{ n: number }>();
-  return row?.n === required.length;
+  const ok = row?.n === required.length;
+  if (ok) {
+    if (!perDb) {
+      perDb = new Map<number, number>();
+      verifiedTablesCache.set(db, perDb);
+    }
+    perDb.set(required.length, now + SCHEMA_CACHE_TTL_MS);
+  }
+  return ok;
 }
 
 function storageReady(bucket: R2Bucket) {

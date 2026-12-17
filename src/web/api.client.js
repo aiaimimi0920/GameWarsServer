@@ -92,9 +92,10 @@ export async function withResponse(
   consume,
 ) {
   if (!connected() && !publicRead) throw new Error("IDENTITY_REQUIRED");
+  const needsFullUrlParse = path.includes("..") || path.includes("\\") || path.includes("//");
   if (
     !path.startsWith("/v1/") ||
-    !new URL(path, "http://gamewars.invalid").pathname.startsWith("/v1/")
+    (needsFullUrlParse && !new URL(path, "http://gamewars.invalid").pathname.startsWith("/v1/"))
   ) {
     throw new Error("INVALID_API_PATH");
   }

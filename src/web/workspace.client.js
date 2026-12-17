@@ -356,19 +356,29 @@ function initGameWorkbench() {
       const manifest = JSON.parse(await manifestFile.text());
       byPath.delete("gamewars.game.json");
       const entries = [...byPath.entries()];
-      const filesMeta = [];
+      const filesMeta = new Array(entries.length);
       const filesBySha = new Map();
-      // 逐文件顺序读取计算 SHA-256 并仅保留轻量 File 句柄，避免 1 GiB 整包在浏览器内存同时驻留
-      for (let i = 0; i < entries.length; i += 1) {
-        const [relPath, fileObj] = entries[i];
-        if (i === 0 || (i + 1) % 8 === 0 || i + 1 === entries.length) {
-          setBanner(`正在计算本地分块 SHA-256 摘要（${i + 1}/${entries.length}）…`);
-        }
-        const buf = await fileObj.arrayBuffer();
-        const sha = await sha256Hex(buf);
-        filesMeta.push({ path: relPath, sha256: sha, size: buf.byteLength });
-        if (!filesBySha.has(sha)) filesBySha.set(sha, fileObj);
-      }
+      // 4 路有界并发计算本地分块 SHA-256 并仅保留轻量 File 句柄，兼顾多核吞吐与有界内存占用
+      let hashCursor = 0;
+      let hashedCount = 0;
+      const hashWorkers = Math.min(4, entries.length);
+      await Promise.all(
+        Array.from({ length: hashWorkers }, async () => {
+          while (hashCursor < entries.length) {
+            const idx = hashCursor;
+            hashCursor += 1;
+            const [relPath, fileObj] = entries[idx];
+            const buf = await fileObj.arrayBuffer();
+            const sha = await sha256Hex(buf);
+            filesMeta[idx] = { path: relPath, sha256: sha, size: buf.byteLength };
+            if (!filesBySha.has(sha)) filesBySha.set(sha, fileObj);
+            hashedCount += 1;
+            if (hashedCount === 1 || hashedCount % 8 === 0 || hashedCount === entries.length) {
+              setBanner(`正在并发计算本地分块 SHA-256 摘要（${hashedCount}/${entries.length}）…`);
+            }
+          }
+        }),
+      );
       const createPayload = {
         label: verLabelInput.value.trim(),
         gameRevision: selectedGame.revision,
@@ -430,6 +440,7 @@ function initGameWorkbench() {
 
   async function refreshAll() {
     if (!connected()) return;
+    const queueJob = reviewer.refreshQueue();
     try {
       const mine = await api("/v1/me/games");
       myGames = mine.items || [];
@@ -441,7 +452,7 @@ function initGameWorkbench() {
     } catch (err) {
       setBanner(`读取我的游戏失败：${err.message}`, "error");
     }
-    await reviewer.refreshQueue();
+    await queueJob;
   }
 
   refreshAllBtn.addEventListener("click", () => void refreshAll());
@@ -462,8 +473,7 @@ async function bootWorkspace() {
       if (pill) pill.textContent = `已登录：${sess.principal.slice(0, 18)}`;
       if (logoutBtn) logoutBtn.hidden = false;
       setBanner("已连接 GameWars 工作台。", "success");
-      await profile.sync();
-      await workbench.refreshAll();
+      await Promise.all([profile.sync(), workbench.refreshAll()]);
     } else if (sess.enabled) {
       if (pill) pill.textContent = "未登录";
       if (loginForm) loginForm.hidden = false;

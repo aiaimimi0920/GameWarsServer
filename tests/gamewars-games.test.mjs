@@ -283,13 +283,13 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
       bundle.files.find((x) => x.path === "index.html"),
     );
 
-    // 核验 0002 热点复合索引存在且单作品详情 / 社交公开接口支持 ETag 304 零载荷协商
+    // 核验 0002 / 0003 热点复合与覆盖索引存在，且单作品详情 / 社交公开接口支持 ETag 304 零载荷协商
     const idxRow = await f.db
       .prepare(
-        "SELECT count(*) AS n FROM sqlite_master WHERE type = 'index' AND name IN ('game_creator_follows_creator', 'games_owner_active_created')",
+        "SELECT count(*) AS n FROM sqlite_master WHERE type = 'index' AND name IN ('game_creator_follows_creator', 'games_owner_active_created', 'game_version_files_feed_cover', 'game_publications_published_cover')",
       )
       .first();
-    assert.equal(idxRow.n, 2);
+    assert.equal(idxRow.n, 4);
 
     const itemRes = await f.request("GET", `/v1/games/feed/${pubId}`, undefined, { token: null });
     assert.equal(itemRes.status, 200);
