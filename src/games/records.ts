@@ -201,21 +201,26 @@ export async function getPublicGameFeedItem(db: D1Database, pubId: string): Prom
 }
 
 export async function listMyGames(db: D1Database, principal: string): Promise<Response> {
-  if (!(await hasGamesSchema(db))) throw new HttpError(503, "SERVICE_UNAVAILABLE");
-  const { results } = await db
-    .prepare(
-      `SELECT g.id, g.owner, g.slug, g.title, g.summary, g.orientation, g.controls_json,
-              g.state, g.revision, g.created_at, g.updated_at,
-              p.id AS publication_id, p.state AS publication_state,
-              p.revision AS publication_revision, p.version_id AS published_version_id
-       FROM games g
-       LEFT JOIN game_publications p ON p.game_id = g.id
-       WHERE g.owner = ? AND g.state = 'active'
-       ORDER BY g.created_at DESC, g.id ASC
-       LIMIT 50`,
-    )
-    .bind(principal)
-    .all<Record<string, unknown>>();
+  let results: Array<Record<string, unknown>>;
+  try {
+    ({ results } = await db
+      .prepare(
+        `SELECT g.id, g.owner, g.slug, g.title, g.summary, g.orientation, g.controls_json,
+                g.state, g.revision, g.created_at, g.updated_at,
+                p.id AS publication_id, p.state AS publication_state,
+                p.revision AS publication_revision, p.version_id AS published_version_id
+         FROM games g
+         LEFT JOIN game_publications p ON p.game_id = g.id
+         WHERE g.owner = ? AND g.state = 'active'
+         ORDER BY g.created_at DESC, g.id ASC
+         LIMIT 50`,
+      )
+      .bind(principal)
+      .all<Record<string, unknown>>());
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+    throw error;
+  }
   return json({
     items: results.map((r) => ({
       id: r.id,
@@ -246,11 +251,16 @@ export async function listOwnerGameVersions(
   gameId: string,
   principal: string,
 ): Promise<Response> {
-  if (!(await hasGamesSchema(db))) throw new HttpError(503, "SERVICE_UNAVAILABLE");
-  const game = await db
-    .prepare("SELECT id, revision FROM games WHERE id = ? AND owner = ? AND state = 'active'")
-    .bind(gameId, principal)
-    .first<{ id: string; revision: number }>();
+  let game: { id: string; revision: number } | null;
+  try {
+    game = await db
+      .prepare("SELECT id, revision FROM games WHERE id = ? AND owner = ? AND state = 'active'")
+      .bind(gameId, principal)
+      .first<{ id: string; revision: number }>();
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+    throw error;
+  }
   if (!game) throw new HttpError(404, "NOT_FOUND");
 
   const { results } = await db
@@ -306,21 +316,26 @@ export async function listPendingGameReviews(
   principal: string,
 ): Promise<Response> {
   reviewers(config);
-  if (!(await hasGamesSchema(db))) return json({ items: [] });
-  const { results } = await db
-    .prepare(
-      `SELECT v.id, v.game_id, g.slug, g.owner, v.label, v.title, v.summary,
-              v.orientation, v.total_bytes, v.file_count, v.revision, v.created_at,
-              (SELECT COUNT(*) FROM game_version_slices s WHERE s.version_id = v.id) AS slice_count
-       FROM game_versions v
-       JOIN games g ON g.id = v.game_id
-       WHERE v.state = 'pending_review' AND g.state = 'active'
-         AND v.game_revision = g.revision AND g.owner != ?
-       ORDER BY v.id ASC
-       LIMIT 30`,
-    )
-    .bind(principal)
-    .all<Record<string, unknown>>();
+  let results: Array<Record<string, unknown>>;
+  try {
+    ({ results } = await db
+      .prepare(
+        `SELECT v.id, v.game_id, g.slug, g.owner, v.label, v.title, v.summary,
+                v.orientation, v.total_bytes, v.file_count, v.revision, v.created_at,
+                (SELECT COUNT(*) FROM game_version_slices s WHERE s.version_id = v.id) AS slice_count
+         FROM game_versions v
+         JOIN games g ON g.id = v.game_id
+         WHERE v.state = 'pending_review' AND g.state = 'active'
+           AND v.game_revision = g.revision AND g.owner != ?
+         ORDER BY v.id ASC
+         LIMIT 30`,
+      )
+      .bind(principal)
+      .all<Record<string, unknown>>());
+  } catch (error) {
+    if (isMissingGamesTable(error)) return json({ items: [] });
+    throw error;
+  }
   return json({
     items: results.map((r) => ({
       id: r.id,
@@ -346,20 +361,25 @@ export async function getGameVersionDetail(
   versionId: string,
   principal: string,
 ): Promise<Response> {
-  if (!(await hasGamesSchema(db))) throw new HttpError(404, "NOT_FOUND");
   const isReviewer = mayReadReview(config, principal);
-  const row = await db
-    .prepare(
-      `SELECT v.*, g.owner, g.slug, g.revision AS current_game_revision, g.state AS game_state,
-              ${FEED_SLICES_SQL} AS slices_json,
-              p.id AS publication_id, p.state AS publication_state, p.revision AS publication_revision
-       FROM game_versions v
-       JOIN games g ON g.id = v.game_id
-       LEFT JOIN game_publications p ON p.game_id = g.id AND p.version_id = v.id
-       WHERE v.id = ? AND g.state = 'active'`,
-    )
-    .bind(versionId)
-    .first<Record<string, unknown>>();
+  let row: Record<string, unknown> | null;
+  try {
+    row = await db
+      .prepare(
+        `SELECT v.*, g.owner, g.slug, g.revision AS current_game_revision, g.state AS game_state,
+                ${FEED_SLICES_SQL} AS slices_json,
+                p.id AS publication_id, p.state AS publication_state, p.revision AS publication_revision
+         FROM game_versions v
+         JOIN games g ON g.id = v.game_id
+         LEFT JOIN game_publications p ON p.game_id = g.id AND p.version_id = v.id
+         WHERE v.id = ? AND g.state = 'active'`,
+      )
+      .bind(versionId)
+      .first<Record<string, unknown>>();
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(404, "NOT_FOUND");
+    throw error;
+  }
   if (!row || (row.owner !== principal && !isReviewer)) {
     throw new HttpError(404, "NOT_FOUND");
   }

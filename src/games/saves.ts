@@ -1,5 +1,6 @@
 import { exactFields, HttpError, json } from "../http";
-import { hasGamesSchema } from "./records";
+import { bytesToHex } from "../traffic/cache";
+import { isMissingGamesTable } from "./records";
 
 const SLOT_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const MAX_SAVE_JSON_BYTES = 512 * 1024;
@@ -10,7 +11,7 @@ export async function sha256HexFromBytes(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const digest = await crypto.subtle.digest("SHA-256", copy);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return bytesToHex(new Uint8Array(digest));
 }
 
 async function readBoundedSaveBody(request: Request): Promise<Record<string, unknown>> {
@@ -57,25 +58,29 @@ export async function listGameSaves(
   principal: string,
   gameId: string,
 ): Promise<Response> {
-  if (!(await hasGamesSchema(db))) throw new HttpError(503, "SERVICE_UNAVAILABLE");
-  const { results } = await db
-    .prepare(
-      `SELECT slot, revision, size, sha256, client_platform, updated_at
-       FROM game_saves WHERE principal = ? AND game_id = ?
-       ORDER BY slot ASC LIMIT 16`,
-    )
-    .bind(principal, gameId)
-    .all<Record<string, unknown>>();
-  return json({
-    items: results.map((s) => ({
-      slot: s.slot,
-      revision: s.revision,
-      size: s.size,
-      sha256: s.sha256,
-      clientPlatform: s.client_platform,
-      updatedAt: s.updated_at,
-    })),
-  });
+  try {
+    const { results } = await db
+      .prepare(
+        `SELECT slot, revision, size, sha256, client_platform, updated_at
+         FROM game_saves WHERE principal = ? AND game_id = ?
+         ORDER BY slot ASC LIMIT 16`,
+      )
+      .bind(principal, gameId)
+      .all<Record<string, unknown>>();
+    return json({
+      items: results.map((s) => ({
+        slot: s.slot,
+        revision: s.revision,
+        size: s.size,
+        sha256: s.sha256,
+        clientPlatform: s.client_platform,
+        updatedAt: s.updated_at,
+      })),
+    });
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+    throw error;
+  }
 }
 
 export async function getGameSave(
@@ -86,22 +91,27 @@ export async function getGameSave(
   slot: string,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
-  if (!(await hasGamesSchema(db))) throw new HttpError(503, "SERVICE_UNAVAILABLE");
-  const row = await db
-    .prepare(
-      `SELECT slot, revision, size, sha256, object_key, client_platform, updated_at
-       FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?`,
-    )
-    .bind(principal, gameId, slot)
-    .first<{
-      slot: string;
-      revision: number;
-      size: number;
-      sha256: string;
-      object_key: string;
-      client_platform: string;
-      updated_at: number;
-    }>();
+  let row: {
+    slot: string;
+    revision: number;
+    size: number;
+    sha256: string;
+    object_key: string;
+    client_platform: string;
+    updated_at: number;
+  } | null;
+  try {
+    row = await db
+      .prepare(
+        `SELECT slot, revision, size, sha256, object_key, client_platform, updated_at
+         FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?`,
+      )
+      .bind(principal, gameId, slot)
+      .first();
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+    throw error;
+  }
   if (!row) {
     return json({ slot, revision: 0, size: 0, sha256: null, clientPlatform: null, data: null });
   }
@@ -128,11 +138,16 @@ export async function putGameSave(
   slot: string,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
-  if (!(await hasGamesSchema(db))) throw new HttpError(503, "SERVICE_UNAVAILABLE");
-  const game = await db
-    .prepare("SELECT id FROM games WHERE id = ? AND state = 'active'")
-    .bind(gameId)
-    .first<{ id: string }>();
+  let game: { id: string } | null;
+  try {
+    game = await db
+      .prepare("SELECT id FROM games WHERE id = ? AND state = 'active'")
+      .bind(gameId)
+      .first<{ id: string }>();
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+    throw error;
+  }
   if (!game) throw new HttpError(404, "NOT_FOUND");
 
   const body = await readBoundedSaveBody(request);
@@ -253,7 +268,6 @@ export async function deleteGameSave(
   slot: string,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
-  if (!(await hasGamesSchema(db))) throw new HttpError(503, "SERVICE_UNAVAILABLE");
 
   const rawExpected = new URL(request.url).searchParams.get("expectedRevision");
   let expectedRev: number | null = null;
@@ -264,12 +278,18 @@ export async function deleteGameSave(
     expectedRev = parsed;
   }
 
-  const prev = await db
-    .prepare(
-      "SELECT revision, object_key FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?",
-    )
-    .bind(principal, gameId, slot)
-    .first<{ revision: number; object_key: string }>();
+  let prev: { revision: number; object_key: string } | null;
+  try {
+    prev = await db
+      .prepare(
+        "SELECT revision, object_key FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?",
+      )
+      .bind(principal, gameId, slot)
+      .first<{ revision: number; object_key: string }>();
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+    throw error;
+  }
 
   if (!prev) {
     if (expectedRev !== null) {

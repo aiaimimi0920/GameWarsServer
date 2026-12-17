@@ -264,6 +264,7 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
   card.append(node("span", "创作者与互动", "kicker"), creatorLine, creatorBio, actionRow);
 
   let activePublicationId = "";
+  let loadedSocialKey = "";
   let activeCreatorId = "";
   let state = {
     likeCount: 0,
@@ -379,8 +380,12 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
     }
   });
 
-  async function syncPublication(publicationId) {
-    activePublicationId = publicationId || "";
+  async function syncPublication(publicationId, force = false) {
+    const nextId = publicationId || "";
+    const cacheKey = `${connected() ? "auth" : "anon"}:${nextId}`;
+    if (!force && nextId && cacheKey === loadedSocialKey) return;
+    activePublicationId = nextId;
+    loadedSocialKey = "";
     activeCreatorId = "";
     if (!activePublicationId) {
       creatorLine.textContent = "暂无作品";
@@ -392,7 +397,8 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
       const data = connected()
         ? await api(`/v1/me/games/${activePublicationId}/social`)
         : await api(`/v1/games/feed/${activePublicationId}/social`, { publicRead: true });
-      if (publicationId !== activePublicationId) return;
+      if (nextId !== activePublicationId) return;
+      loadedSocialKey = cacheKey;
       activeCreatorId = data.creator?.id || "";
       creatorLine.textContent = data.creator?.displayName || "GameWars 创作者";
       creatorBio.textContent = data.creator?.bio || "独立游戏创作者";
@@ -412,5 +418,78 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
     }
   }
 
-  return { element: card, syncPublication };
+  return {
+    element: card,
+    syncPublication,
+    invalidate() {
+      loadedSocialKey = "";
+    },
+  };
+}
+
+/**
+ * 双通道有界后台预热调度器：
+ * - 会话内已预热 URL 去重（上限 256 条），左右切短片零重复下载；
+ * - 严格限制同时最多 2 路低优先级预取，避免抢占前景 `<video>` H.264 硬解码流；
+ * - 当前卡片首跳资源预热完成后，空闲预取下一款游戏的入口 HTML 与首推短片首帧。
+ */
+export function createPrewarmScheduler(isPlaying) {
+  const warmed = new Set();
+  let timer = 0;
+  let controller = null;
+
+  function remember(url) {
+    if (warmed.size >= 256) {
+      const oldest = warmed.values().next().value;
+      if (oldest) warmed.delete(oldest);
+    }
+    warmed.add(url);
+  }
+
+  function stop() {
+    clearTimeout(timer);
+    controller?.abort();
+    controller = null;
+  }
+
+  function schedule(item, clip, nextItem) {
+    stop();
+    if (typeof globalThis.HTMLVideoElement === "undefined" || !item || !clip) return;
+    timer = setTimeout(() => {
+      if (isPlaying()) return;
+      const ctrl = new AbortController();
+      controller = ctrl;
+      const base = `/v1/games/play/${item.publicationId}`;
+      const queue = [
+        item.entryUrl,
+        ...(item.bootFiles || []).map((p) => `${base}/${p}`),
+        ...(clip.presetUrl ? [clip.presetUrl] : []),
+        ...(clip.preloadFiles || []).map((p) => `${base}/${p}`),
+      ];
+      if (nextItem?.entryUrl) queue.push(nextItem.entryUrl);
+      const unique = [...new Set(queue)].filter((u) => u && !warmed.has(u));
+      if (!unique.length) return;
+
+      let cursor = 0;
+      for (let lane = 0; lane < Math.min(2, unique.length); lane += 1) {
+        void (async () => {
+          while (!ctrl.signal.aborted && !isPlaying() && cursor < unique.length) {
+            const url = unique[cursor];
+            cursor += 1;
+            try {
+              const res = await fetch(url, { signal: ctrl.signal, credentials: "omit" });
+              if (res.ok) {
+                await res.arrayBuffer();
+                remember(url);
+              }
+            } catch {
+              // 切卡或进入开玩态时由 AbortController 主动熔断
+            }
+          }
+        })();
+      }
+    }, 220);
+  }
+
+  return { stop, schedule };
 }

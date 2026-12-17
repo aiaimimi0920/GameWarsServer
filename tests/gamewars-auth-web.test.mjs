@@ -40,6 +40,17 @@ test("内置 Web 静态资源 ETag/304、CSP 护栏、IPv6 /64 限流与 CI 秘�
     const bridgeJs = await f.request("GET", "/game-bridge.client.js", undefined, { token: null });
     assert.equal(bridgeJs.status, 200);
     assert.match(String(bridgeJs.body), /gamewars-bridge-v1/);
+    const fingerprintedJs = await f.request(
+      "GET",
+      "/game-bridge.client.js?v=abcdef012345",
+      undefined,
+      { token: null },
+    );
+    assert.equal(fingerprintedJs.status, 200);
+    assert.equal(
+      fingerprintedJs.headers.get("cache-control"),
+      "public, max-age=31536000, immutable",
+    );
 
     // 同一 IPv6 /64 子网下轮换后缀仍共享限流配额
     for (const suffix of ["1", "2", "3"]) {

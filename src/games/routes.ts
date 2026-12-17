@@ -100,11 +100,12 @@ export async function publicGameRoutes(
     const pubId = feedMatch[1] ?? "";
     if (!uuid.test(pubId)) throw new HttpError(404, "NOT_FOUND");
     if (url.search) throw new HttpError(400, "INVALID_QUERY");
-    if (request.method === "HEAD") {
-      const { status, headers } = await getPublicGameFeedItem(env.DB, pubId);
-      return new Response(null, { status, headers });
-    }
-    return getPublicGameFeedItem(env.DB, pubId);
+    return withPublicEdgeCache(
+      request,
+      publicTtl,
+      async (upstream) => cachedPublicJson(upstream, await getPublicGameFeedItem(env.DB, pubId)),
+      ctx,
+    );
   }
 
   const playMatch = /^\/v1\/games\/play\/([0-9a-f-]{36})\/(.+)$/.exec(url.pathname);

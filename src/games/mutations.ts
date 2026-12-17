@@ -1,4 +1,5 @@
 import { HttpError, json } from "../http";
+import { bytesToHex } from "../traffic/cache";
 import {
   type GameControl,
   type GameOrientation,
@@ -7,7 +8,7 @@ import {
   type ValidatedGameBundle,
 } from "./manifest";
 import type { ReviewConfig } from "./policy";
-import { getGameVersionDetail, hasGamesSchema } from "./records";
+import { getGameVersionDetail, isMissingGamesTable } from "./records";
 
 export interface Receipt {
   fingerprint: string;
@@ -23,7 +24,7 @@ export function validateIdempotencyKey(key: string): void {
 
 export async function sha256Hex(payload: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return bytesToHex(new Uint8Array(digest));
 }
 
 export async function fingerprintOf(scope: string, input: unknown): Promise<string> {
@@ -43,7 +44,6 @@ export async function createGame(
   },
 ): Promise<Response> {
   validateIdempotencyKey(key);
-  if (!(await hasGamesSchema(db))) throw new HttpError(503, "SERVICE_UNAVAILABLE");
   const fingerprint = await fingerprintOf("game:create", input);
   const operation = crypto.randomUUID();
   const id = crypto.randomUUID();
@@ -52,45 +52,47 @@ export async function createGame(
   const controlsJson = JSON.stringify(input.controls);
   const gate = "EXISTS (SELECT 1 FROM mutation_requests WHERE operation_id = ? AND status = 201)";
 
-  const results = await db.batch<Receipt>([
-    db
-      .prepare(
-        `INSERT INTO mutation_requests
+  let results: D1Result<Receipt>[];
+  try {
+    results = await db.batch<Receipt>([
+      db
+        .prepare(
+          `INSERT INTO mutation_requests
           (principal, request_key, fingerprint, operation_id, status, created_at)
          VALUES (?, ?, ?, ?, CASE
            WHEN EXISTS (SELECT 1 FROM games WHERE slug = ?) THEN 409
            ELSE 201 END, ?)
          ON CONFLICT(principal, request_key) DO NOTHING`,
-      )
-      .bind(principal, key, fingerprint, operation, input.slug, nowIso),
-    db
-      .prepare(
-        `INSERT INTO games
+        )
+        .bind(principal, key, fingerprint, operation, input.slug, nowIso),
+      db
+        .prepare(
+          `INSERT INTO games
           (id, owner, slug, title, summary, orientation, controls_json, state, revision, created_at, updated_at)
          SELECT ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ? WHERE ${gate}`,
-      )
-      .bind(
-        id,
-        principal,
-        input.slug,
-        input.title,
-        input.summary,
-        input.orientation,
-        controlsJson,
-        now,
-        now,
-        operation,
-      ),
-    db
-      .prepare(
-        `INSERT INTO game_creators (id, owner)
+        )
+        .bind(
+          id,
+          principal,
+          input.slug,
+          input.title,
+          input.summary,
+          input.orientation,
+          controlsJson,
+          now,
+          now,
+          operation,
+        ),
+      db
+        .prepare(
+          `INSERT INTO game_creators (id, owner)
          SELECT lower(hex(randomblob(16))), ? WHERE ${gate}
          ON CONFLICT(owner) DO NOTHING`,
-      )
-      .bind(principal, operation),
-    db
-      .prepare(
-        `UPDATE mutation_requests SET response = CASE
+        )
+        .bind(principal, operation),
+      db
+        .prepare(
+          `UPDATE mutation_requests SET response = CASE
           WHEN status = 201 THEN (
             SELECT json_object(
               'id', g.id, 'owner', g.owner, 'slug', g.slug, 'title', g.title,
@@ -100,20 +102,24 @@ export async function createGame(
           )
           ELSE '{"error":"GAME_SLUG_TAKEN"}' END
          WHERE operation_id = ?`,
-      )
-      .bind(id, operation),
-    db
-      .prepare(
-        `INSERT INTO game_events (operation_id, game_id, version_id, actor, action, revision, created_at)
+        )
+        .bind(id, operation),
+      db
+        .prepare(
+          `INSERT INTO game_events (operation_id, game_id, version_id, actor, action, revision, created_at)
          SELECT ?, id, NULL, ?, 'game_created', revision, ? FROM games WHERE id = ? AND ${gate}`,
-      )
-      .bind(operation, principal, now, id, operation),
-    db
-      .prepare(
-        "SELECT fingerprint, status, response FROM mutation_requests WHERE principal = ? AND request_key = ?",
-      )
-      .bind(principal, key),
-  ]);
+        )
+        .bind(operation, principal, now, id, operation),
+      db
+        .prepare(
+          "SELECT fingerprint, status, response FROM mutation_requests WHERE principal = ? AND request_key = ?",
+        )
+        .bind(principal, key),
+    ]);
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+    throw error;
+  }
   const receipt = results.at(-1)?.results[0];
   if (!receipt) throw new Error("MISSING_MUTATION_RECEIPT");
   if (receipt.fingerprint !== fingerprint) throw new HttpError(409, "IDEMPOTENCY_CONFLICT");
@@ -131,11 +137,18 @@ export async function createGameVersion(
   bundle: ValidatedGameBundle,
 ): Promise<Response> {
   validateIdempotencyKey(key);
-  if (!(await hasGamesSchema(db))) throw new HttpError(503, "SERVICE_UNAVAILABLE");
-  const game = await db
-    .prepare("SELECT id, slug, revision FROM games WHERE id = ? AND owner = ? AND state = 'active'")
-    .bind(gameId, principal)
-    .first<{ id: string; slug: string; revision: number }>();
+  let game: { id: string; slug: string; revision: number } | null;
+  try {
+    game = await db
+      .prepare(
+        "SELECT id, slug, revision FROM games WHERE id = ? AND owner = ? AND state = 'active'",
+      )
+      .bind(gameId, principal)
+      .first<{ id: string; slug: string; revision: number }>();
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+    throw error;
+  }
   if (!game) throw new HttpError(404, "NOT_FOUND");
   if (bundle.slug !== game.slug) throw new HttpError(422, "GAME_SLUG_MISMATCH");
 
@@ -350,8 +363,19 @@ export async function submitGameVersion(
   }
 
   const uniqueHashes = [...new Set(files.results.map((f) => f.sha256))];
-  const heads = await Promise.all(uniqueHashes.map((h) => bucket.head(`game-blobs/${h}`)));
-  if (heads.some((obj) => !obj)) throw new HttpError(409, "MISSING_GAME_BLOBS");
+  let headCursor = 0;
+  let missingInR2 = false;
+  await Promise.all(
+    Array.from({ length: Math.min(16, uniqueHashes.length) }, async () => {
+      while (!missingInR2 && headCursor < uniqueHashes.length) {
+        const idx = headCursor;
+        headCursor += 1;
+        const obj = await bucket.head(`game-blobs/${uniqueHashes[idx]}`);
+        if (!obj) missingInR2 = true;
+      }
+    }),
+  );
+  if (missingInR2) throw new HttpError(409, "MISSING_GAME_BLOBS");
 
   const fingerprint = await fingerprintOf("game_version:submit", { versionId, expectedRevision });
   const operation = crypto.randomUUID();
@@ -359,44 +383,59 @@ export async function submitGameVersion(
   const nowIso = new Date(now).toISOString();
   const gate = "EXISTS (SELECT 1 FROM mutation_requests WHERE operation_id = ? AND status = 200)";
 
-  const results = await db.batch<Receipt>([
-    db
-      .prepare(
-        `INSERT INTO mutation_requests
+  let results: D1Result<Receipt>[];
+  try {
+    results = await db.batch<Receipt>([
+      db
+        .prepare(
+          `INSERT INTO mutation_requests
           (principal, request_key, fingerprint, operation_id, status, created_at)
          VALUES (?, ?, ?, ?, CASE
            WHEN NOT EXISTS (SELECT 1 FROM game_versions WHERE id = ? AND state = 'uploading') THEN 409
            WHEN NOT EXISTS (SELECT 1 FROM game_versions WHERE id = ? AND revision = ?) THEN 409
            ELSE 200 END, ?)
          ON CONFLICT(principal, request_key) DO NOTHING`,
-      )
-      .bind(principal, key, fingerprint, operation, versionId, versionId, expectedRevision, nowIso),
-    db
-      .prepare(
-        `UPDATE game_versions SET state = 'pending_review', revision = revision + 1, updated_at = ?
+        )
+        .bind(
+          principal,
+          key,
+          fingerprint,
+          operation,
+          versionId,
+          versionId,
+          expectedRevision,
+          nowIso,
+        ),
+      db
+        .prepare(
+          `UPDATE game_versions SET state = 'pending_review', revision = revision + 1, updated_at = ?
          WHERE id = ? AND ${gate}`,
-      )
-      .bind(now, versionId, operation),
-    db
-      .prepare(
-        `UPDATE mutation_requests SET response = CASE
+        )
+        .bind(now, versionId, operation),
+      db
+        .prepare(
+          `UPDATE mutation_requests SET response = CASE
           WHEN status = 200 THEN '{"submitted":true}'
           ELSE '{"error":"REVISION_CONFLICT"}' END
          WHERE operation_id = ?`,
-      )
-      .bind(operation),
-    db
-      .prepare(
-        `INSERT INTO game_events (operation_id, game_id, version_id, actor, action, revision, created_at)
+        )
+        .bind(operation),
+      db
+        .prepare(
+          `INSERT INTO game_events (operation_id, game_id, version_id, actor, action, revision, created_at)
          SELECT ?, game_id, id, ?, 'version_submitted', revision, ? FROM game_versions WHERE id = ? AND ${gate}`,
-      )
-      .bind(operation, principal, now, versionId, operation),
-    db
-      .prepare(
-        "SELECT fingerprint, status, response FROM mutation_requests WHERE principal = ? AND request_key = ?",
-      )
-      .bind(principal, key),
-  ]);
+        )
+        .bind(operation, principal, now, versionId, operation),
+      db
+        .prepare(
+          "SELECT fingerprint, status, response FROM mutation_requests WHERE principal = ? AND request_key = ?",
+        )
+        .bind(principal, key),
+    ]);
+  } catch (error) {
+    if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+    throw error;
+  }
   const receipt = results.at(-1)?.results[0];
   if (!receipt) throw new Error("MISSING_MUTATION_RECEIPT");
   if (receipt.fingerprint !== fingerprint) throw new HttpError(409, "IDEMPOTENCY_CONFLICT");

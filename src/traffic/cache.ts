@@ -15,15 +15,22 @@ export function parseEdgeTtl(raw: string | undefined, maxSeconds: number): numbe
   return Math.min(parsed, maxSeconds);
 }
 
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += HEX_BYTE[bytes[i] ?? 0];
+  }
+  return out;
+}
+
 export async function etagOf(payload: string | Uint8Array): Promise<string> {
   const bytes = typeof payload === "string" ? new TextEncoder().encode(payload) : payload;
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const digest = await crypto.subtle.digest("SHA-256", copy);
-  const hex = Array.from(new Uint8Array(digest).subarray(0, 16), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
-  return `"${hex}"`;
+  return `"${bytesToHex(new Uint8Array(digest, 0, 16))}"`;
 }
 
 function normalizeTag(tag: string): string {
@@ -209,7 +216,14 @@ export async function maybePurgePublicEdgeCache(
       "/v1/games/feed?limit=10&orientation=portrait",
     );
     const gamePubMatch = /^\/v1\/game-publications\/([0-9a-f-]{36})\/unlist$/.exec(pathname);
-    if (gamePubMatch) targets.push(`/v1/games/feed/${gamePubMatch[1]}`);
+    if (gamePubMatch) {
+      targets.push(`/v1/games/feed/${gamePubMatch[1]}`, `/v1/games/feed/${gamePubMatch[1]}/social`);
+    }
+  }
+  const socialMutMatch =
+    /^\/v1\/me\/games\/([0-9a-f-]{36})\/social\/(?:like|bookmark|follow)$/.exec(pathname);
+  if (socialMutMatch) {
+    targets.push(`/v1/games/feed/${socialMutMatch[1]}/social`);
   }
 
   if (!targets.length) return;

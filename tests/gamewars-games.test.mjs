@@ -273,6 +273,34 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
       bundle.files.find((x) => x.path === "index.html"),
     );
 
+    // 核验 0002 热点复合索引存在且单作品详情 / 社交公开接口支持 ETag 304 零载荷协商
+    const idxRow = await f.db
+      .prepare(
+        "SELECT count(*) AS n FROM sqlite_master WHERE type = 'index' AND name IN ('game_creator_follows_creator', 'games_owner_active_created')",
+      )
+      .first();
+    assert.equal(idxRow.n, 2);
+
+    const itemRes = await f.request("GET", `/v1/games/feed/${pubId}`, undefined, { token: null });
+    assert.equal(itemRes.status, 200);
+    const itemEtag = itemRes.headers.get("etag");
+    assert.ok(itemEtag);
+    const item304 = await f.request("GET", `/v1/games/feed/${pubId}`, undefined, {
+      token: null,
+      headers: { "if-none-match": itemEtag },
+    });
+    assert.equal(item304.status, 304);
+
+    const socRes = await f.request("GET", `/v1/games/feed/${pubId}/social`, undefined, {
+      token: null,
+    });
+    assert.equal(socRes.status, 200);
+    const soc304 = await f.request("GET", `/v1/games/feed/${pubId}/social`, undefined, {
+      token: null,
+      headers: { "if-none-match": socRes.headers.get("etag") },
+    });
+    assert.equal(soc304.status, 304);
+
     // 在架作品请求不存在的子文件返回 404 GAME_FILE_NOT_FOUND（区别于下架 410）
     const missingSub = await f.request(
       "GET",

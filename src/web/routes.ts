@@ -32,14 +32,18 @@ export const WEB_CSP =
 
 const etags = new Map<string, Promise<string>>();
 
-export function webCacheControl(pathname: string): string {
-  return pathname === "/" || pathname === "/workspace"
-    ? "public, max-age=60, must-revalidate"
+export function webCacheControl(pathname: string, versioned = false): string {
+  if (pathname === "/" || pathname === "/workspace") {
+    return "public, max-age=60, must-revalidate";
+  }
+  return versioned
+    ? "public, max-age=31536000, immutable"
     : "public, max-age=300, stale-while-revalidate=86400";
 }
 
 export async function webRoutes(request: Request): Promise<Response | null> {
-  const pathname = new URL(request.url).pathname;
+  const url = new URL(request.url);
+  const { pathname } = url;
   const asset = assets[pathname];
   if (!asset || !["GET", "HEAD"].includes(request.method)) return null;
   let pendingEtag = etags.get(pathname);
@@ -51,7 +55,7 @@ export async function webRoutes(request: Request): Promise<Response | null> {
   const headers = {
     "Content-Type": `${asset[1]}; charset=utf-8`,
     ETag: etag,
-    "Cache-Control": webCacheControl(pathname),
+    "Cache-Control": webCacheControl(pathname, url.searchParams.has("v")),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
     "Content-Security-Policy": WEB_CSP,

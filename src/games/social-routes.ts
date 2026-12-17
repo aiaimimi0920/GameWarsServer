@@ -1,4 +1,5 @@
 import { exactFields, HttpError, json, readJson, uuid } from "../http";
+import { cachedPublicJson } from "../traffic/cache";
 import {
   creatorWorks,
   gameSocial,
@@ -46,19 +47,25 @@ function hasControlCharacters(text: string, multiline = false) {
 }
 
 export async function publicGameSocialRoutes(request: Request, db: D1Database) {
-  if (request.method !== "GET") return null;
+  if (!["GET", "HEAD"].includes(request.method)) return null;
   const url = new URL(request.url);
   const social = /^\/v1\/games\/feed\/([^/]+)\/social$/.exec(url.pathname);
   if (social) {
     noQuery(url);
-    return json(await gameSocial(db, publicationId(social[1] ?? ""), null));
+    return cachedPublicJson(
+      request,
+      json(await gameSocial(db, publicationId(social[1] ?? ""), null)),
+      5,
+      30,
+      120,
+    );
   }
   const author = /^\/v1\/games\/creators\/([^/]+)$/.exec(url.pathname);
   if (author) {
     const id = author[1] ?? "";
     if (!isCreatorId(id)) throw new HttpError(404, "NOT_FOUND");
     const { after, limit } = page(url);
-    return json(await creatorWorks(db, id, after, limit));
+    return cachedPublicJson(request, json(await creatorWorks(db, id, after, limit)), 5, 30, 120);
   }
   return null;
 }

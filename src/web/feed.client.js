@@ -4,6 +4,7 @@ import {
   bindFeedGestures,
   bindFeedKeyboard,
   createFeedHeader,
+  createPrewarmScheduler,
   createSocialCard,
   readShareParams,
 } from "./feed-social.client.js";
@@ -36,8 +37,7 @@ function bootFeed() {
   let activeMode = "slice";
   let capsuleExpanded = false;
   let activeIframe = null;
-  let prewarmController = null;
-  let prewarmTimer = 0;
+  const prewarm = createPrewarmScheduler(() => playing);
 
   const currentItem = () => items[gameIndex] || null;
   const currentClip = () => {
@@ -200,12 +200,6 @@ function bootFeed() {
     },
   });
 
-  function stopPrewarm() {
-    clearTimeout(prewarmTimer);
-    prewarmController?.abort();
-    prewarmController = null;
-  }
-
   function destroyActiveGame() {
     playing = false;
     capsuleExpanded = false;
@@ -221,28 +215,11 @@ function bootFeed() {
     activeIframe = null;
   }
 
-  function schedulePrewarm(item, clip) {
-    stopPrewarm();
-    if (typeof globalThis.HTMLVideoElement === "undefined" || !item || !clip) return;
-    prewarmTimer = setTimeout(() => {
-      if (playing) return;
-      const ctrl = new AbortController();
-      prewarmController = ctrl;
-      const base = `/v1/games/play/${item.publicationId}`;
-      const urls = new Set([
-        item.entryUrl,
-        ...(item.bootFiles || []).map((p) => `${base}/${p}`),
-        ...(clip.preloadFiles || []).map((p) => `${base}/${p}`),
-      ]);
-      for (const u of urls) fetch(u, { signal: ctrl.signal, credentials: "omit" }).catch(() => {});
-    }, 260);
-  }
-
   function paintCurrentCard() {
     const item = currentItem();
     if (!item) {
       destroyActiveGame();
-      stopPrewarm();
+      prewarm.stop();
       video.pause?.();
       video.removeAttribute?.("src");
       deck.hidden = true;
@@ -309,7 +286,7 @@ function bootFeed() {
     if (!playing) {
       if (video.getAttribute?.("src") !== clip.clipUrl) video.setAttribute("src", clip.clipUrl);
       video.play?.().catch(() => {});
-      schedulePrewarm(item, clip);
+      prewarm.schedule(item, clip, items[gameIndex + 1] || null);
     }
   }
 
@@ -317,7 +294,7 @@ function bootFeed() {
     const item = currentItem();
     const clip = currentClip();
     if (!item || !clip) return;
-    stopPrewarm();
+    prewarm.stop();
     destroyActiveGame();
     playing = true;
     activeMode = mode;
@@ -486,6 +463,7 @@ function bootFeed() {
     loadFeed,
     resetIdentity() {
       bridge.clearSaves();
+      socialCard.invalidate();
       paintCurrentCard();
     },
   };
