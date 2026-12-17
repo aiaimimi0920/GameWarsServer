@@ -26,6 +26,7 @@ interface SocialRow {
   bio: string;
   likeCount: number;
   bookmarkCount: number;
+  followerCount: number;
   liked: number;
   bookmarked: number;
   following: number;
@@ -37,6 +38,7 @@ export async function gameSocial(db: D1Database, publicationId: string, principa
       `SELECT g.id AS gameId, c.id AS creatorId, c.display_name AS displayName, c.bio,
         (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'like') AS likeCount,
         (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark') AS bookmarkCount,
+        (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = c.id) AS followerCount,
         EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'like' AND principal = ?1) AS liked,
         EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark' AND principal = ?1) AS bookmarked,
         EXISTS(SELECT 1 FROM game_creator_follows WHERE creator_id = c.id AND principal = ?1) AS following
@@ -50,6 +52,7 @@ export async function gameSocial(db: D1Database, publicationId: string, principa
     creator: { id: row.creatorId, displayName: row.displayName, bio: row.bio },
     likeCount: row.likeCount,
     bookmarkCount: row.bookmarkCount,
+    followerCount: row.followerCount,
     ...(principal !== null
       ? { liked: !!row.liked, bookmarked: !!row.bookmarked, following: !!row.following }
       : {}),
@@ -109,9 +112,13 @@ export async function creatorWorks(
   limit: number,
 ) {
   const creator = await db
-    .prepare("SELECT id, display_name AS displayName, bio FROM game_creators WHERE id = ?")
+    .prepare(
+      `SELECT id, display_name AS displayName, bio,
+         (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = game_creators.id) AS followerCount
+       FROM game_creators WHERE id = ?`,
+    )
     .bind(creatorId)
-    .first<Creator>();
+    .first<Creator & { followerCount: number }>();
   if (!creator) throw new HttpError(404, "NOT_FOUND");
   return { creator, ...(await listWorks(db, "c.id = ?", [creatorId], after, limit)) };
 }

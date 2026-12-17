@@ -219,6 +219,9 @@ function initGameWorkbench() {
       });
       bar.append(selectBtn);
       if (g.publication?.state === "published") {
+        const playLink = Object.assign(node("a", "打开秒玩页 ↗", "gw-nav-link"), {
+          href: `/?publication=${encodeURIComponent(g.publication.id)}`,
+        });
         const unlistBtn = Object.assign(node("button", "即时下架", "danger"), { type: "button" });
         unlistBtn.addEventListener("click", async () => {
           try {
@@ -237,7 +240,7 @@ function initGameWorkbench() {
             setBanner(`下架失败：${err.message}`, "error");
           }
         });
-        bar.append(unlistBtn);
+        bar.append(playLink, unlistBtn);
       }
       card.append(bar);
       gamesList.append(card);
@@ -298,6 +301,37 @@ function initGameWorkbench() {
       await refreshAll();
     } catch (err) {
       setBanner(`登记游戏失败：${err.message}`, "error");
+    }
+  });
+
+  dirInput.addEventListener("change", async () => {
+    const manifestFile = [...(dirInput.files || [])].find(
+      (f) => normalizeRelativePath(f) === "gamewars.game.json",
+    );
+    if (!manifestFile) return;
+    try {
+      const manifest = JSON.parse(await manifestFile.text());
+      const matched = manifest.slug ? myGames.find((g) => g.slug === manifest.slug) : null;
+      if (matched) {
+        selectedGame = matched;
+        renderMyGames();
+        void loadOwnerVersions(matched.id);
+        setBanner(`已识别清单并自动选中游戏《${matched.title}》（${matched.slug}）。`, "success");
+      } else {
+        if (typeof manifest.slug === "string" && manifest.slug) slugInput.value = manifest.slug;
+        if (typeof manifest.title === "string" && manifest.title) titleInput.value = manifest.title;
+        if (typeof manifest.summary === "string" && manifest.summary) {
+          summaryInput.value = manifest.summary;
+        }
+        if (["landscape", "portrait", "adaptive"].includes(manifest.orientation)) {
+          orientSelect.value = manifest.orientation;
+        }
+        setBanner(
+          `已从 gamewars.game.json 预填新游戏表单（${manifest.slug || "未命名"}），请先点击「登记新游戏」。`,
+        );
+      }
+    } catch {
+      setBanner("解析所选目录中的 gamewars.game.json 失败，请检查 JSON 语法。", "error");
     }
   });
 

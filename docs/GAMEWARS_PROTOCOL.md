@@ -27,8 +27,8 @@
 | `GET \| HEAD /v1/games/feed/:pubId` | 公开 | 单款已上架作品详情（供精准分享直达） |
 | `GET \| HEAD /v1/games/play/:pubId/*path` | 公开（实时核验上架） | 流式返回游戏分块，支持 `Range` `206` 与 `ETag` `304` |
 | `GET \| HEAD /v1/games/preview/:ticket/*path` | 10 分钟能力票据 | 审核员/创作者隔离沙箱实测流（`private, no-store`） |
-| `GET /v1/games/feed/:pubId/social` | 公开 | 作者公开资料及作品喜欢、收藏总数 |
-| `GET /v1/games/creators/:creatorId` | 公开 | 作者公开主页与已上架作品分页 |
+| `GET /v1/games/feed/:pubId/social` | 公开 | 作者公开资料及作品喜欢、收藏、作者粉丝总数（`followerCount`） |
+| `GET /v1/games/creators/:creatorId` | 公开 | 作者公开主页（含 `followerCount`）与已上架作品分页 |
 | `POST /v1/games` / `GET /v1/me/games` | NAccount | 登记新游戏与查询本人名下游戏 |
 | `GET \| POST /v1/games/:id/versions` | Owner | 查询版本或提交 `gamewars.game.json` 清单并返回差量 `missingBlobs` |
 | `PUT /v1/games/:id/versions/:verId/blobs/:sha256` | Owner | `FixedLengthStream` 上传缺失分块并核验 SHA-256 与 MP4 时长 |
@@ -41,7 +41,8 @@
 | `POST /v1/game-publications/:pubId/unlist` | Owner | 即时下架并清理边缘缓存 |
 | `GET /v1/me/games/:gameId/saves` | NAccount | 列出当前账号在该游戏下的云存档槽（最多 16 槽） |
 | `GET \| PUT /v1/me/games/:gameId/saves/:slot` | NAccount | 跨端 CAS 云存档读写（冲突返回 `409 SAVE_REVISION_CONFLICT`） |
-| `GET /v1/me/games/:pubId/social` | NAccount | 读取作品社交计数及本人喜欢/收藏/关注状态 |
+| `DELETE /v1/me/games/:gameId/saves/:slot` | NAccount | 删除指定云存档槽与 R2 对象（可选 `?expectedRevision=<n>` CAS 保护） |
+| `GET /v1/me/games/:pubId/social` | NAccount | 读取作品社交计数（含 `followerCount`）及本人喜欢/收藏/关注状态 |
 | `PUT /v1/me/games/:pubId/social/:kind` | NAccount | 幂等切换 `like` / `bookmark` / `follow` |
 | `GET \| PUT /v1/me/game-creator` | NAccount | 读取或更新本人公开创作者昵称与简介 |
 | `GET /v1/me/game-social?kind=...` | NAccount | 分页读取我的喜欢、收藏或关注作者作品 |

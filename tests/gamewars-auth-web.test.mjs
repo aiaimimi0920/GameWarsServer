@@ -14,6 +14,8 @@ test("内置 Web 静态资源 ETag/304、CSP 护栏、IPv6 /64 限流与 CI 秘�
     const home = await f.request("GET", "/", undefined, { token: null });
     assert.equal(home.status, 200);
     assert.match(String(home.body), /GameWars/);
+    assert.match(String(home.body), /https:\/\/assetlibrary\.aiaimimi\.com/);
+    assert.match(String(home.body), /id="creator-dialog"/);
     assert.match(
       home.headers.get("content-security-policy") ?? "",
       /form-action 'self' https:\/\/auth\.aiaimimi\.com/,

@@ -1,5 +1,11 @@
 import { api, connected } from "./api.client.js";
-import { bindFeedAuthHeader, createSocialCard, readShareParams } from "./feed-social.client.js";
+import {
+  bindFeedAuthHeader,
+  bindFeedKeyboard,
+  createFeedHeader,
+  createSocialCard,
+  readShareParams,
+} from "./feed-social.client.js";
 import {
   attachGameWarsHostBridge,
   buildClipDeck,
@@ -40,73 +46,16 @@ function bootFeed() {
     return clips[clipIndex] || clips[0] || null;
   };
 
-  const header = node("div", "", "gf-header-strip");
-  const headerCopy = node("div");
-  headerCopy.append(
-    node("p", "GameWars · 实机短片秒玩流", "kicker"),
-    Object.assign(node("h1", "刷到爽点，第 1 秒满配开战"), { id: "store-game-feed-title" }),
-    node(
-      "p",
-      "上下切换游戏，左右切换概览与爽点切片；点击「秒玩此爽点」零菜单直达承诺场景。",
-      "muted",
-    ),
-  );
-
-  const headerActions = node("div", "", "gf-header-actions");
-  const orientTabs = node("div", "", "gf-segmented");
-  const orientButtons = new Map();
-  for (const [val, label] of [
-    ["", "全部画幅"],
-    ["landscape", "横屏 16:9"],
-    ["portrait", "竖屏 9:16"],
-  ]) {
-    const btn = Object.assign(node("button", label), { type: "button" });
-    btn.setAttribute("aria-pressed", String(val === ""));
-    btn.addEventListener("click", () => {
-      if (orientationFilter === val && !socialFilter) return;
-      socialFilter = "";
-      orientationFilter = val;
-      syncFilterButtons();
+  const feedHeader = createFeedHeader({
+    setStatus,
+    onChangeFilter({ orientation, social }) {
+      orientationFilter = orientation;
+      socialFilter = social;
       void loadFeed();
-    });
-    orientButtons.set(val, btn);
-    orientTabs.append(btn);
-  }
-
-  const socialTabs = node("div", "", "gf-segmented");
-  const socialButtons = new Map();
-  for (const [val, label] of [
-    ["like", "我的喜欢"],
-    ["bookmark", "我的收藏"],
-    ["follow", "关注动态"],
-  ]) {
-    const btn = Object.assign(node("button", label), { type: "button" });
-    btn.setAttribute("aria-pressed", "false");
-    btn.addEventListener("click", () => {
-      if (!connected()) {
-        setStatus("请先登录 NAccount 后查看个人喜欢、收藏与关注作品。", "error");
-        return;
-      }
-      socialFilter = socialFilter === val ? "" : val;
-      syncFilterButtons();
-      void loadFeed();
-    });
-    socialButtons.set(val, btn);
-    socialTabs.append(btn);
-  }
-
-  function syncFilterButtons() {
-    for (const [k, b] of orientButtons)
-      b.setAttribute("aria-pressed", String(!socialFilter && orientationFilter === k));
-    for (const [k, b] of socialButtons) b.setAttribute("aria-pressed", String(socialFilter === k));
-  }
-
-  const refreshBtn = Object.assign(node("button", "刷新"), {
-    type: "button",
-    id: "store-game-refresh",
+    },
+    onRefresh: () => void loadFeed(true),
+    onExitShare: () => void loadFeed(true),
   });
-  headerActions.append(orientTabs, socialTabs, refreshBtn);
-  header.append(headerCopy, headerActions);
 
   const emptyBox = Object.assign(node("div", "", "store-empty"), {
     id: "store-game-empty",
@@ -180,7 +129,30 @@ function bootFeed() {
   const railSummary = node("p", "", "muted");
   const metaGrid = node("div", "", "gf-meta-grid");
   const saveHint = Object.assign(node("p", "", "muted"), { id: "store-game-save-status" });
-  const socialCard = createSocialCard({ status: setStatus, getCurrentClip: currentClip });
+  const socialCard = createSocialCard({
+    status: setStatus,
+    getCurrentClip: currentClip,
+    onSelectPublication: async (pubId) => {
+      const idx = items.findIndex((it) => it.publicationId === pubId);
+      if (idx >= 0) {
+        destroyActiveGame();
+        gameIndex = idx;
+        clipIndex = items[idx]?.overviewClip ? 1 : 0;
+        paintCurrentCard();
+        return;
+      }
+      try {
+        const work = await api(`/v1/games/feed/${encodeURIComponent(pubId)}`, { publicRead: true });
+        destroyActiveGame();
+        items = [work, ...items];
+        gameIndex = 0;
+        clipIndex = work.overviewClip ? 1 : 0;
+        paintCurrentCard();
+      } catch (err) {
+        setStatus(`切换作品失败：${err.message}`, "error");
+      }
+    },
+  });
   railTop.append(
     node("p", "当前游戏档案", "kicker"),
     railTitle,
@@ -196,7 +168,7 @@ function bootFeed() {
   railNav.append(prevGameBtn, nextGameBtn);
   rail.append(railTop, railNav);
   deck.append(viewport, rail);
-  if (root) root.append(header, emptyBox, deck);
+  if (root) root.append(feedHeader.element, emptyBox, deck);
 
   const bridge = attachGameWarsHostBridge({
     getSession() {
@@ -383,18 +355,26 @@ function bootFeed() {
   capFullBtn.addEventListener("click", () => launchGame("full"));
   playSliceBtn.addEventListener("click", () => launchGame("slice"));
   playFullBtn.addEventListener("click", () => launchGame("full"));
-  prevClipBtn.addEventListener("click", () => {
-    if (!playing && clipIndex > 0) {
-      clipIndex -= 1;
-      paintCurrentCard();
-    }
-  });
-  nextClipBtn.addEventListener("click", () => {
+  function stepClip(delta) {
     const item = currentItem();
-    if (!playing && item && clipIndex + 1 < buildClipDeck(item).length) {
-      clipIndex += 1;
+    if (playing || !item) return;
+    const target = clipIndex + delta;
+    if (target >= 0 && target < buildClipDeck(item).length) {
+      clipIndex = target;
       paintCurrentCard();
     }
+  }
+  prevClipBtn.addEventListener("click", () => stepClip(-1));
+  nextClipBtn.addEventListener("click", () => stepClip(1));
+  bindFeedKeyboard({
+    isPlaying: () => playing,
+    onExitPlay: () => {
+      destroyActiveGame();
+      paintCurrentCard();
+    },
+    onPlaySlice: () => launchGame("slice"),
+    onStepGame: (d) => void stepGame(d),
+    onStepClip: stepClip,
   });
 
   async function stepGame(delta) {
@@ -413,7 +393,6 @@ function bootFeed() {
 
   prevGameBtn.addEventListener("click", () => void stepGame(-1));
   nextGameBtn.addEventListener("click", () => void stepGame(1));
-  refreshBtn.addEventListener("click", () => void loadFeed(true));
 
   async function fetchPublicPage(after = "", append = false, reload = false) {
     const params = new URLSearchParams({ limit: "10" });
@@ -442,6 +421,7 @@ function bootFeed() {
     destroyActiveGame();
     try {
       const share = readShareParams();
+      feedHeader.setShareActive(!!share && !share.invalid);
       if (share) {
         if (share.invalid) throw new Error("游戏分享链接格式无效");
         const shared = await api(`/v1/games/feed/${encodeURIComponent(share.publication)}`, {
@@ -490,7 +470,7 @@ function bootFeed() {
     e.preventDefault();
     searchQuery = (el("feed-query")?.value || "").trim();
     socialFilter = "";
-    syncFilterButtons();
+    feedHeader.clearSocial();
     void loadFeed(true);
   });
 

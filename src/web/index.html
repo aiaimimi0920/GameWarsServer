@@ -26,8 +26,10 @@
           <button type="submit">搜索</button>
         </form>
         <div class="gw-account">
+          <a class="gw-nav-link" href="https://assetlibrary.aiaimimi.com">应用与素材库 ↗</a>
+          <a class="gw-nav-link" href="/workspace" id="workspace-link">创作者与审核台 ↗</a>
+          <a class="gw-nav-link" href="https://account.aiaimimi.com/">账号中心 ↗</a>
           <span id="session-status" class="session-pill" role="status">正在读取登录状态…</span>
-          <a id="workspace-link" href="/workspace">创作者与审核台 ↗</a>
           <form id="login-form" action="/auth/login" method="post" hidden>
             <button type="submit" class="primary">登录 NAccount</button>
           </form>
@@ -39,5 +41,17 @@
     <main class="gw-main">
       <section id="game-feed" aria-labelledby="store-game-feed-title"></section>
     </main>
+    <dialog id="creator-dialog" class="gw-dialog" aria-labelledby="creator-dialog-title">
+      <div class="gw-dialog-head">
+        <div>
+          <p class="kicker">创作者公开主页</p>
+          <h2 id="creator-dialog-title">创作者</h2>
+        </div>
+        <button id="creator-dialog-close" type="button">关闭</button>
+      </div>
+      <p id="creator-dialog-bio" class="muted"></p>
+      <p id="creator-dialog-stats" class="session-pill"></p>
+      <div id="creator-dialog-works" class="gw-dialog-list"></div>
+    </dialog>
   </body>
 </html>

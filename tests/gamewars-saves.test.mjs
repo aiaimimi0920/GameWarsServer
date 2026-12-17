@@ -82,6 +82,27 @@ test("跨五端 CAS 云存档读写、冲突拦截与并发写保护唯一赢家
     assert.equal(stale.status, 409);
     assert.equal(stale.body.error, "SAVE_REVISION_CONFLICT");
     assert.equal(stale.body.currentRevision, 1);
+
+    // CAS 删除存档槽：旧 expectedRevision 返回 409，匹配 revision 删除 D1 行并清理 R2 对象
+    const staleDel = await f.request("DELETE", `${savePath}?expectedRevision=9`);
+    assert.equal(staleDel.status, 409);
+    assert.equal(staleDel.body.error, "SAVE_REVISION_CONFLICT");
+    assert.equal(staleDel.body.currentRevision, 1);
+
+    const deleted = await f.request("DELETE", `${savePath}?expectedRevision=1`);
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.body.deleted, true);
+    assert.equal(deleted.body.deletedRevision, 1);
+    assert.equal((await f.bucket.list({ prefix: "game-saves/" })).objects.length, 0);
+
+    const afterDel = await f.request("GET", savePath);
+    assert.equal(afterDel.status, 200);
+    assert.equal(afterDel.body.revision, 0);
+    assert.equal(afterDel.body.data, null);
+
+    const repeatDel = await f.request("DELETE", savePath);
+    assert.equal(repeatDel.status, 200);
+    assert.equal(repeatDel.body.deleted, false);
   } finally {
     await f.dispose();
   }

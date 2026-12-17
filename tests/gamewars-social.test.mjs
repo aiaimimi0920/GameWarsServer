@@ -97,12 +97,17 @@ test("就绪探针、创作者资料、喜欢/收藏/关注幂等互动、下架
       { enabled: true },
       { principal: "user:player" },
     );
-    await f.request(
+    const followRes = await f.request(
       "PUT",
       `/v1/me/games/${first.pubId}/social/follow`,
       { enabled: true },
       { principal: "user:player" },
     );
+    assert.equal(followRes.body.followerCount, 1);
+    const pubSocial = await f.request("GET", `/v1/games/feed/${first.pubId}/social`, undefined, {
+      token: null,
+    });
+    assert.equal(pubSocial.body.followerCount, 1);
 
     const followed = await f.request("GET", "/v1/me/game-social?kind=follow", undefined, {
       principal: "user:player",
@@ -130,6 +135,7 @@ test("就绪探针、创作者资料、喜欢/收藏/关注幂等互动、下架
       undefined,
       { token: null },
     );
+    assert.equal(authorWorks.body.creator.followerCount, 1);
     assert.equal(authorWorks.body.items.length, 1);
     assert.equal(authorWorks.body.items[0].publicationId, second.pubId);
 

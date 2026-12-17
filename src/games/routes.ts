@@ -30,7 +30,7 @@ import {
   reviewGameVersion,
   unlistGamePublication,
 } from "./review-publish";
-import { getGameSave, listGameSaves, putGameSave } from "./saves";
+import { deleteGameSave, getGameSave, listGameSaves, putGameSave } from "./saves";
 import { streamPreviewGameFile, streamPublishedGameFile, uploadGameBlob } from "./storage";
 
 export interface GameEnv extends ReviewConfig, TrafficCacheEnv {
@@ -155,6 +155,9 @@ export async function authenticatedGameRoutes(
     if (method === "GET") return getGameSave(env.DB, env.OBJECTS, principal, gameId, slot);
     if (method === "PUT") {
       return putGameSave(request, env.DB, env.OBJECTS, principal, gameId, slot);
+    }
+    if (method === "DELETE") {
+      return deleteGameSave(request, env.DB, env.OBJECTS, principal, gameId, slot);
     }
   }
 

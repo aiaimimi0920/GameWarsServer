@@ -46,7 +46,146 @@ export function readShareParams() {
   return { publication: pub, slice };
 }
 
-export function createSocialCard({ status, getCurrentClip }) {
+export function clearShareParams() {
+  window.history?.replaceState?.(null, "", window.location.pathname || "/");
+}
+
+export function createFeedHeader({ setStatus, onChangeFilter, onRefresh, onExitShare }) {
+  let orientation = "";
+  let social = "";
+
+  const header = node("div", "", "gf-header-strip");
+  const headerCopy = node("div");
+  headerCopy.append(
+    node("p", "GameWars · 实机短片秒玩流", "kicker"),
+    Object.assign(node("h1", "刷到爽点，第 1 秒满配开战"), { id: "store-game-feed-title" }),
+    node(
+      "p",
+      "上下切换游戏，左右切换概览与爽点切片；点击「秒玩此爽点」零菜单直达承诺场景。",
+      "muted",
+    ),
+  );
+
+  const headerActions = node("div", "", "gf-header-actions");
+  const orientTabs = node("div", "", "gf-segmented");
+  const orientButtons = new Map();
+  const socialTabs = node("div", "", "gf-segmented");
+  const socialButtons = new Map();
+
+  function syncButtons() {
+    for (const [k, b] of orientButtons)
+      b.setAttribute("aria-pressed", String(!social && orientation === k));
+    for (const [k, b] of socialButtons) b.setAttribute("aria-pressed", String(social === k));
+  }
+
+  for (const [val, label] of [
+    ["", "全部画幅"],
+    ["landscape", "横屏 16:9"],
+    ["portrait", "竖屏 9:16"],
+  ]) {
+    const btn = Object.assign(node("button", label), { type: "button" });
+    btn.setAttribute("aria-pressed", String(val === ""));
+    btn.addEventListener("click", () => {
+      if (orientation === val && !social) return;
+      social = "";
+      orientation = val;
+      syncButtons();
+      onChangeFilter({ orientation, social });
+    });
+    orientButtons.set(val, btn);
+    orientTabs.append(btn);
+  }
+
+  for (const [val, label] of [
+    ["like", "我的喜欢"],
+    ["bookmark", "我的收藏"],
+    ["follow", "关注动态"],
+  ]) {
+    const btn = Object.assign(node("button", label), { type: "button" });
+    btn.setAttribute("aria-pressed", "false");
+    btn.addEventListener("click", () => {
+      if (!connected()) {
+        setStatus("请先登录 NAccount 后查看个人喜欢、收藏与关注作品。", "error");
+        return;
+      }
+      social = social === val ? "" : val;
+      syncButtons();
+      onChangeFilter({ orientation, social });
+    });
+    socialButtons.set(val, btn);
+    socialTabs.append(btn);
+  }
+
+  const exitShareBtn = Object.assign(node("button", "← 返回全部推荐流"), {
+    type: "button",
+    id: "store-game-exit-share",
+    hidden: true,
+  });
+  exitShareBtn.addEventListener("click", () => {
+    clearShareParams();
+    exitShareBtn.hidden = true;
+    onExitShare();
+  });
+  const refreshBtn = Object.assign(node("button", "刷新"), {
+    type: "button",
+    id: "store-game-refresh",
+  });
+  refreshBtn.addEventListener("click", onRefresh);
+
+  headerActions.append(exitShareBtn, orientTabs, socialTabs, refreshBtn);
+  header.append(headerCopy, headerActions);
+  return {
+    element: header,
+    setShareActive(active) {
+      exitShareBtn.hidden = !active;
+    },
+    clearSocial() {
+      social = "";
+      syncButtons();
+    },
+  };
+}
+
+export function bindFeedKeyboard({ isPlaying, onExitPlay, onPlaySlice, onStepGame, onStepClip }) {
+  window.addEventListener?.("keydown", (e) => {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    const dialog = document.getElementById("creator-dialog");
+    if (dialog?.open || dialog?.hasAttribute?.("open")) return;
+    const tag = document.activeElement?.tagName || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (isPlaying()) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onExitPlay();
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      onStepGame(-1);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      onStepGame(1);
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      onStepClip(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      onStepClip(1);
+    } else if (e.key === "Enter" && (!tag || tag === "BODY")) {
+      e.preventDefault();
+      onPlaySlice();
+    }
+  });
+}
+
+function closeCreatorDialog(dialog) {
+  if (!dialog) return;
+  if (typeof dialog.close === "function") dialog.close();
+  else dialog.removeAttribute("open");
+}
+
+export function createSocialCard({ status, getCurrentClip, onSelectPublication }) {
   const card = node("div", "", "gf-social-card");
   const creatorLine = node("strong", "创作者加载中…");
   const creatorBio = node("p", "", "muted");
@@ -57,27 +196,47 @@ export function createSocialCard({ status, getCurrentClip }) {
     type: "button",
     id: "social-bookmark",
   });
-  const followBtn = Object.assign(node("button", "+ 关注作者"), {
+  const followBtn = Object.assign(node("button", "+ 关注作者 · 0"), {
     type: "button",
     id: "social-follow",
+  });
+  const creatorHomeBtn = Object.assign(node("button", "作者主页 ↗"), {
+    type: "button",
+    id: "social-creator-home",
   });
   const shareBtn = Object.assign(node("button", "复制爽点链接"), {
     type: "button",
     id: "social-share",
   });
-  actionRow.append(likeBtn, bookmarkBtn, followBtn, shareBtn);
+  actionRow.append(likeBtn, bookmarkBtn, followBtn, creatorHomeBtn, shareBtn);
   card.append(node("span", "创作者与互动", "kicker"), creatorLine, creatorBio, actionRow);
 
   let activePublicationId = "";
-  let state = { likeCount: 0, bookmarkCount: 0, liked: false, bookmarked: false, following: false };
+  let activeCreatorId = "";
+  let state = {
+    likeCount: 0,
+    bookmarkCount: 0,
+    followerCount: 0,
+    liked: false,
+    bookmarked: false,
+    following: false,
+  };
+
+  const dialog = document.getElementById("creator-dialog");
+  document
+    .getElementById("creator-dialog-close")
+    ?.addEventListener("click", () => closeCreatorDialog(dialog));
 
   function paint() {
     likeBtn.textContent = `♥ 喜欢 ${state.likeCount}`;
     likeBtn.setAttribute("aria-pressed", String(!!state.liked));
     bookmarkBtn.textContent = `★ 收藏 ${state.bookmarkCount}`;
     bookmarkBtn.setAttribute("aria-pressed", String(!!state.bookmarked));
-    followBtn.textContent = state.following ? "✓ 已关注作者" : "+ 关注作者";
+    followBtn.textContent = state.following
+      ? `✓ 已关注 · ${state.followerCount}`
+      : `+ 关注作者 · ${state.followerCount}`;
     followBtn.setAttribute("aria-pressed", String(!!state.following));
+    creatorHomeBtn.disabled = !activeCreatorId;
   }
 
   async function toggle(kind, currentFlag) {
@@ -102,6 +261,57 @@ export function createSocialCard({ status, getCurrentClip }) {
   bookmarkBtn.addEventListener("click", () => void toggle("bookmark", state.bookmarked));
   followBtn.addEventListener("click", () => void toggle("follow", state.following));
 
+  creatorHomeBtn.addEventListener("click", async () => {
+    if (!activeCreatorId || !dialog) return;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    const titleEl = document.getElementById("creator-dialog-title");
+    const bioEl = document.getElementById("creator-dialog-bio");
+    const statsEl = document.getElementById("creator-dialog-stats");
+    const worksEl = document.getElementById("creator-dialog-works");
+    if (titleEl) titleEl.textContent = creatorLine.textContent;
+    if (bioEl) bioEl.textContent = "正在读取作者已上架作品…";
+    if (statsEl) statsEl.textContent = `粉丝 ${state.followerCount}`;
+    worksEl?.replaceChildren();
+    try {
+      const res = await api(`/v1/games/creators/${encodeURIComponent(activeCreatorId)}`, {
+        publicRead: true,
+      });
+      if (titleEl) titleEl.textContent = res.creator?.displayName || "GameWars 创作者";
+      if (bioEl) bioEl.textContent = res.creator?.bio || "独立游戏创作者";
+      const works = res.items || [];
+      if (statsEl) {
+        statsEl.textContent = `粉丝 ${res.creator?.followerCount ?? state.followerCount} · 上架作品 ${works.length}`;
+      }
+      if (worksEl) {
+        worksEl.replaceChildren();
+        for (const w of works) {
+          const row = node("div", "", "row-card");
+          row.append(
+            node("strong", w.title),
+            node("span", w.summary || "支持分片爽点秒玩", "muted"),
+          );
+          const jumpBtn = Object.assign(
+            node(
+              "button",
+              w.publicationId === activePublicationId ? "当前正在浏览" : "立即切到此作",
+              w.publicationId === activePublicationId ? "" : "primary",
+            ),
+            { type: "button", disabled: w.publicationId === activePublicationId },
+          );
+          jumpBtn.addEventListener("click", () => {
+            closeCreatorDialog(dialog);
+            onSelectPublication?.(w.publicationId);
+          });
+          row.append(jumpBtn);
+          worksEl.append(row);
+        }
+      }
+    } catch (err) {
+      if (bioEl) bioEl.textContent = `加载创作者主页失败：${err.message}`;
+    }
+  });
+
   shareBtn.addEventListener("click", async () => {
     if (!activePublicationId) return;
     const clip = getCurrentClip();
@@ -119,9 +329,11 @@ export function createSocialCard({ status, getCurrentClip }) {
 
   async function syncPublication(publicationId) {
     activePublicationId = publicationId || "";
+    activeCreatorId = "";
     if (!activePublicationId) {
       creatorLine.textContent = "暂无作品";
       creatorBio.textContent = "";
+      paint();
       return;
     }
     try {
@@ -129,11 +341,13 @@ export function createSocialCard({ status, getCurrentClip }) {
         ? await api(`/v1/me/games/${activePublicationId}/social`)
         : await api(`/v1/games/feed/${activePublicationId}/social`, { publicRead: true });
       if (publicationId !== activePublicationId) return;
+      activeCreatorId = data.creator?.id || "";
       creatorLine.textContent = data.creator?.displayName || "GameWars 创作者";
       creatorBio.textContent = data.creator?.bio || "独立游戏创作者";
       state = {
         likeCount: data.likeCount || 0,
         bookmarkCount: data.bookmarkCount || 0,
+        followerCount: data.followerCount || 0,
         liked: !!data.liked,
         bookmarked: !!data.bookmarked,
         following: !!data.following,
@@ -142,6 +356,7 @@ export function createSocialCard({ status, getCurrentClip }) {
     } catch {
       creatorLine.textContent = "GameWars 创作者";
       creatorBio.textContent = "";
+      paint();
     }
   }
 

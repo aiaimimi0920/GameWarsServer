@@ -243,3 +243,57 @@ export async function putGameSave(
     updatedAt: now,
   });
 }
+
+export async function deleteGameSave(
+  request: Request,
+  db: D1Database,
+  bucket: R2Bucket,
+  principal: string,
+  gameId: string,
+  slot: string,
+): Promise<Response> {
+  if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
+  if (!(await hasGamesSchema(db))) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+
+  const rawExpected = new URL(request.url).searchParams.get("expectedRevision");
+  let expectedRev: number | null = null;
+  if (rawExpected !== null) {
+    if (!/^[0-9]+$/.test(rawExpected)) throw new HttpError(400, "INVALID_REVISION");
+    const parsed = Number(rawExpected);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new HttpError(400, "INVALID_REVISION");
+    expectedRev = parsed;
+  }
+
+  const prev = await db
+    .prepare(
+      "SELECT revision, object_key FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?",
+    )
+    .bind(principal, gameId, slot)
+    .first<{ revision: number; object_key: string }>();
+
+  if (!prev) {
+    if (expectedRev !== null) {
+      return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: 0 }, 409);
+    }
+    return json({ slot, deleted: false });
+  }
+  if (expectedRev !== null && prev.revision !== expectedRev) {
+    return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: prev.revision }, 409);
+  }
+
+  const del = await db
+    .prepare(
+      "DELETE FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ? AND revision = ?",
+    )
+    .bind(principal, gameId, slot, prev.revision)
+    .run();
+  if (!del.meta.changes) {
+    const latest = await db
+      .prepare("SELECT revision FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?")
+      .bind(principal, gameId, slot)
+      .first<{ revision: number }>();
+    return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: latest?.revision ?? 0 }, 409);
+  }
+  await bucket.delete(prev.object_key).catch(() => {});
+  return json({ slot, deleted: true, deletedRevision: prev.revision });
+}
