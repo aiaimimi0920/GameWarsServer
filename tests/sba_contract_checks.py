@@ -27,7 +27,7 @@ DISCOVERY = {
 config = {
     'accountId': 'bea2e3be0577ee4f7b3ffae4df6f53bb',
     'worker': 'gamewars',
-    'origin': 'https://gamewars.yamiyu.com',
+    'origin': 'https://gamewars.aiaimimi.com',
     'identity': {'issuer': 'https://auth.aiaimimi.com', 'clientId': 'gamewars-web-client'},
     'database': {'id': '00000000-0000-4000-8000-000000000001', 'name': 'gamewars-db'},
     'bucket': 'gamewars-objects',

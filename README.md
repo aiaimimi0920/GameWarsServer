@@ -1,6 +1,6 @@
 # GameWarsServer
 
-**GameWars（`https://gamewars.yamiyu.com`）** 独立云端游戏平台服务端仓库，运行在 **Cloudflare Workers + D1 + R2 + Workers Static Assets** 上，为 Web 端与原生五端客户端仓库 `GameWarsClient`（iOS / Android 手机 / iPadOS / Android 平板 / PC Tauri 2）提供分片秒玩信息流、创作者去重上传、并排爽点审核、跨端 CAS 云存档与创作者社交服务。
+**GameWars（`https://gamewars.aiaimimi.com`）** 独立云端游戏平台服务端仓库，运行在 **Cloudflare Workers + D1 + R2 + Workers Static Assets** 上，为 Web 端与原生五端客户端仓库 `GameWarsClient`（iOS / Android 手机 / iPadOS / Android 平板 / PC Tauri 2）提供分片秒玩信息流、创作者去重上传、并排爽点审核、跨端 CAS 云存档与创作者社交服务。
 
 ## 核心架构与职责
 

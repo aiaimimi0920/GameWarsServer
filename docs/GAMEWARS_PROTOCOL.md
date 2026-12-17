@@ -1,6 +1,6 @@
 # GameWars 分片秒玩协议、HTTP API 与 SpringBok 部署契约
 
-本文档定义 `GameWarsServer`（`https://gamewars.yamiyu.com`）与 `GameWarsClient`（`gamewars-core` Rust 引擎、`gamewars-sdk.js`、五端原生客户端及 `gamewars-cli`）之间的正式协议契约。
+本文档定义 `GameWarsServer`（`https://gamewars.aiaimimi.com`）与 `GameWarsClient`（`gamewars-core` Rust 引擎、`gamewars-sdk.js`、五端原生客户端及 `gamewars-cli`）之间的正式协议契约。
 
 ## 1. 游戏包与爽点直达预算（`gamewars.game.json`）
 
@@ -48,7 +48,7 @@
 
 ## 4. SpringBok 部署与保数据升级
 
-- `.sba/manifest.json`（v3，`id: "gamewars-server"`）与 `.sba/deployment.json`（v2，`target: "cloudflare-workers"`）声明单账号 Worker、自定义域名（`https://gamewars.yamiyu.com`）、D1 数据库与私有 R2 存储桶。
+- `.sba/manifest.json`（v3，`id: "gamewars-server"`）与 `.sba/deployment.json`（v2，`target: "cloudflare-workers"`）声明单账号 Worker、自定义域名（`https://gamewars.aiaimimi.com`）、D1 数据库与私有 R2 存储桶。
 - `deploy` 校验目标 Worker 未占用、D1 为空库、R2 关闭公开访问与 `https://auth.aiaimimi.com` OIDC Discovery 正常后，应用 `db/*.sql` 并上传 Worker、Static Assets、限流绑定、自定义域名与每分钟定时清理触发器。
 - `update` 在迁移前导出 D1 快照至同实例私有 R2 `_sba_backups/<taskId>/<sha256>.sql` 并独立读回校验，迁移后逐表核对全部持久业务行摘要与非备份 R2 对象清单未丢失（`backup-created` + `data-preserved`），再切换新版本 Worker。
 - `verify` 不使用云部署写凭据，只读核验 `/healthz`、`/readyz`、`/readyz/games`、`/auth/session` 与 `/v1/games/feed?limit=1`。

@@ -78,7 +78,7 @@ test("NAccount 网页 PKCE 会话（CSRF 绑定）与 GameWarsClient 原生 Bear
   const f = await fixture();
   const worker = await hostWorker();
   const issuer = `https://${randomUUID()}.naccount.test`;
-  const origin = "https://gamewars.yamiyu.com";
+  const origin = "https://gamewars.aiaimimi.com";
   const env = {
     ...f.env,
     NACCOUNT_ISSUER: issuer,
