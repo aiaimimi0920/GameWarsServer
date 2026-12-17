@@ -179,6 +179,58 @@ export function bindFeedKeyboard({ isPlaying, onExitPlay, onPlaySlice, onStepGam
   });
 }
 
+export function bindFeedGestures({ viewport, isPlaying, onStepGame, onStepClip }) {
+  if (!viewport?.addEventListener) return;
+  let touchX = 0;
+  let touchY = 0;
+  let tracking = false;
+  let lastWheelAt = 0;
+
+  viewport.addEventListener(
+    "touchstart",
+    (e) => {
+      if (isPlaying() || e.touches?.length !== 1) return;
+      tracking = true;
+      touchX = e.touches[0].clientX;
+      touchY = e.touches[0].clientY;
+    },
+    { passive: true },
+  );
+
+  viewport.addEventListener(
+    "touchend",
+    (e) => {
+      if (!tracking || isPlaying() || !e.changedTouches?.length) return;
+      tracking = false;
+      const dx = e.changedTouches[0].clientX - touchX;
+      const dy = e.changedTouches[0].clientY - touchY;
+      if (Math.abs(dx) < 42 && Math.abs(dy) < 42) return;
+      if (Math.abs(dy) >= Math.abs(dx)) onStepGame(dy < 0 ? 1 : -1);
+      else onStepClip(dx < 0 ? 1 : -1);
+    },
+    { passive: true },
+  );
+
+  viewport.addEventListener(
+    "wheel",
+    (e) => {
+      if (isPlaying()) return;
+      const now = Date.now();
+      if (now - lastWheelAt < 280) return;
+      if (Math.abs(e.deltaY) >= 28 && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+        e.preventDefault();
+        lastWheelAt = now;
+        onStepGame(e.deltaY > 0 ? 1 : -1);
+      } else if (Math.abs(e.deltaX) >= 28) {
+        e.preventDefault();
+        lastWheelAt = now;
+        onStepClip(e.deltaX > 0 ? 1 : -1);
+      }
+    },
+    { passive: false },
+  );
+}
+
 function closeCreatorDialog(dialog) {
   if (!dialog) return;
   if (typeof dialog.close === "function") dialog.close();

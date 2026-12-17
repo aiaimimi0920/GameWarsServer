@@ -267,6 +267,21 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
     assert.equal(feed.status, 200);
     assert.equal(feed.body.items.length, 1);
     assert.equal(feed.body.items[0].publicationId, pubId);
+    assert.equal(feed.body.items[0].files.length, bundle.files.length);
+    assert.deepEqual(
+      feed.body.items[0].files.find((x) => x.path === "index.html"),
+      bundle.files.find((x) => x.path === "index.html"),
+    );
+
+    // 在架作品请求不存在的子文件返回 404 GAME_FILE_NOT_FOUND（区别于下架 410）
+    const missingSub = await f.request(
+      "GET",
+      `/v1/games/play/${pubId}/missing-asset.png`,
+      undefined,
+      { token: null },
+    );
+    assert.equal(missingSub.status, 404);
+    assert.equal(missingSub.body.error, "GAME_FILE_NOT_FOUND");
 
     // 检验沙箱头、GameWars SHA256 头与 Range 206
     const entryRes = await f.request("GET", `/v1/games/play/${pubId}/index.html`, undefined, {
@@ -283,16 +298,16 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
     assert.equal(rangeRes.status, 206);
     assert.equal((await rangeRes.arrayBuffer()).byteLength, 20);
 
-    // 即时下架后回源立即 404
+    // 即时下架后回源立即返回 410 PUBLICATION_UNLISTED，通知五端客户端即时熔断剔除本地缓存
     const unlisted = await f.request("POST", `/v1/game-publications/${pubId}/unlist`, {
       revision: published.body.revision,
     });
     assert.equal(unlisted.status, 200);
-    assert.equal(
-      (await f.request("GET", `/v1/games/play/${pubId}/index.html`, undefined, { token: null }))
-        .status,
-      404,
-    );
+    const revokedPlay = await f.request("GET", `/v1/games/play/${pubId}/index.html`, undefined, {
+      token: null,
+    });
+    assert.equal(revokedPlay.status, 410);
+    assert.equal(revokedPlay.body.error, "PUBLICATION_UNLISTED");
     assert.equal(
       (await f.request("GET", "/v1/games/feed?limit=10", undefined, { token: null })).body.items
         .length,

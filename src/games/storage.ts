@@ -250,21 +250,45 @@ export async function streamPublishedGameFile(
   rawPath: string,
 ): Promise<Response> {
   const cleanPath = safeGamePath(rawPath);
-  const file = await db
+  const row = await db
     .prepare(
-      `SELECT f.sha256, f.size, f.content_type
+      `SELECT p.state AS pub_state, g.state AS game_state, v.state AS ver_state,
+              (v.game_revision = g.revision AND p.version_revision = v.revision) AS current_binding,
+              f.sha256, f.size, f.content_type
        FROM game_publications p
        JOIN games g ON g.id = p.game_id
        JOIN game_versions v ON v.id = p.version_id
-       JOIN game_version_files f ON f.version_id = v.id AND f.path = ?
-       WHERE p.id = ? AND p.state = 'published' AND g.state = 'active'
-         AND v.state = 'approved' AND v.game_revision = g.revision
-         AND p.version_revision = v.revision`,
+       LEFT JOIN game_version_files f ON f.version_id = v.id AND f.path = ?
+       WHERE p.id = ?`,
     )
     .bind(cleanPath, pubId)
-    .first<{ sha256: string; size: number; content_type: string }>();
-  if (!file) throw new HttpError(404, "NOT_FOUND");
-  return respondWithGameBlob(request, bucket, file, "public, no-cache");
+    .first<{
+      pub_state: string;
+      game_state: string;
+      ver_state: string;
+      current_binding: number;
+      sha256: string | null;
+      size: number | null;
+      content_type: string | null;
+    }>();
+  if (!row) throw new HttpError(404, "NOT_FOUND");
+  if (
+    row.pub_state !== "published" ||
+    row.game_state !== "active" ||
+    row.ver_state !== "approved" ||
+    !row.current_binding
+  ) {
+    throw new HttpError(410, "PUBLICATION_UNLISTED");
+  }
+  if (!row.sha256 || row.size === null || !row.content_type) {
+    throw new HttpError(404, "GAME_FILE_NOT_FOUND");
+  }
+  return respondWithGameBlob(
+    request,
+    bucket,
+    { sha256: row.sha256, size: row.size, content_type: row.content_type },
+    "public, no-cache",
+  );
 }
 
 export async function streamPreviewGameFile(

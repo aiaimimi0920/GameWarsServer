@@ -10,12 +10,14 @@
 
 ## 2. 宿主沙箱桥接协议（`gamewars-bridge-v1`）
 
-对外游戏 HTML/SVG 均下发 `Content-Security-Policy: sandbox allow-scripts; ...` 及 `X-GameWars-Content-Sha256`。Web 宿主使用无 `allow-same-origin` 的 `<iframe sandbox="allow-scripts">`，游戏内 `gamewars-sdk.js` 通过 `postMessage` 交互：
+对外游戏 HTML/SVG 均下发 `Content-Security-Policy: sandbox allow-scripts; ...` 及 `X-GameWars-Content-Sha256`。Web 宿主使用无 `allow-same-origin` 的 `<iframe sandbox="allow-scripts">`，游戏内 `gamewars-sdk.js` 在首帧握手时转交 `MessageChannel` 专属端口并绑定单局 `sessionId`：
 
-- `gamewars:sdk-hello` → 宿主回复 `gamewars:init`（携带 `mode`、`sliceId`、`preset` 与 `initialSave`）
+- `gamewars:sdk-hello` → 宿主认领专属 `MessagePort` 并回复 `gamewars:init`（携带 `sessionId`、`mode`、`sliceId`、`preset` 与 `initialSave`）及当前页面 `gamewars:lifecycle`（`pause` / `resume`）
 - `gamewars:ready` → 宿主冻结后台预热并零黑屏切换至交互画布
 - `gamewars:save` / `gamewars:save:ack` → 代理写入 `/v1/me/games/:gameId/saves/:slot`
 - `gamewars:load` / `gamewars:load:ack` → 代理读取 `/v1/me/games/:gameId/saves/:slot`
+- `gamewars:delete-save` / `gamewars:delete-save:ack` → 代理删除 `/v1/me/games/:gameId/saves/:slot`
+- `gamewars:list-saves` / `gamewars:list-saves:ack` → 代理列出 `/v1/me/games/:gameId/saves`
 
 ## 3. HTTP API 路由总表
 
@@ -23,9 +25,9 @@
 | --- | --- | --- |
 | `GET /healthz` | 公开 | 存活探针与固定 `sourceSha` / `version` |
 | `GET /readyz` / `GET /readyz/games` | 公开 | 只读探测身份配置、15 张 D1 表与私有 R2 存储就绪状态 |
-| `GET /v1/games/feed` | 公开（边缘 SWR） | 分片秒玩信息流（支持 `limit`、`after`、`orientation`、`q`） |
-| `GET \| HEAD /v1/games/feed/:pubId` | 公开 | 单款已上架作品详情（供精准分享直达） |
-| `GET \| HEAD /v1/games/play/:pubId/*path` | 公开（实时核验上架） | 流式返回游戏分块，支持 `Range` `206` 与 `ETag` `304` |
+| `GET /v1/games/feed` | 公开（边缘 SWR） | 分片秒玩信息流（含可信版本 `files` 摘要清单，支持 `limit`、`after`、`orientation`、`q`） |
+| `GET \| HEAD /v1/games/feed/:pubId` | 公开 | 单款已上架作品详情（含 `files` 摘要清单，供精准分享直达） |
+| `GET \| HEAD /v1/games/play/:pubId/*path` | 公开（实时核验上架） | 流式返回游戏分块（`Range` `206` / `ETag` `304`；缺子文件返回 `404 GAME_FILE_NOT_FOUND`，已下架返回 `410 PUBLICATION_UNLISTED`） |
 | `GET \| HEAD /v1/games/preview/:ticket/*path` | 10 分钟能力票据 | 审核员/创作者隔离沙箱实测流（`private, no-store`） |
 | `GET /v1/games/feed/:pubId/social` | 公开 | 作者公开资料及作品喜欢、收藏、作者粉丝总数（`followerCount`） |
 | `GET /v1/games/creators/:creatorId` | 公开 | 作者公开主页（含 `followerCount`）与已上架作品分页 |

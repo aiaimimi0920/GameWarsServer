@@ -9,6 +9,7 @@ import {
   withResponse,
 } from "./api.client.js";
 import {
+  formatBytes,
   inputControl,
   labeledControl,
   node,
@@ -354,13 +355,19 @@ function initGameWorkbench() {
     try {
       const manifest = JSON.parse(await manifestFile.text());
       byPath.delete("gamewars.game.json");
+      const entries = [...byPath.entries()];
       const filesMeta = [];
-      const buffersBySha = new Map();
-      for (const [relPath, fileObj] of byPath) {
+      const filesBySha = new Map();
+      // 逐文件顺序读取计算 SHA-256 并仅保留轻量 File 句柄，避免 1 GiB 整包在浏览器内存同时驻留
+      for (let i = 0; i < entries.length; i += 1) {
+        const [relPath, fileObj] = entries[i];
+        if (i === 0 || (i + 1) % 8 === 0 || i + 1 === entries.length) {
+          setBanner(`正在计算本地分块 SHA-256 摘要（${i + 1}/${entries.length}）…`);
+        }
         const buf = await fileObj.arrayBuffer();
         const sha = await sha256Hex(buf);
         filesMeta.push({ path: relPath, sha256: sha, size: buf.byteLength });
-        buffersBySha.set(sha, buf);
+        if (!filesBySha.has(sha)) filesBySha.set(sha, fileObj);
       }
       const createPayload = {
         label: verLabelInput.value.trim(),
@@ -377,20 +384,44 @@ function initGameWorkbench() {
         key: opCreate.key,
         body: createPayload,
       });
-      for (const missing of ver.missingBlobs || []) {
-        await withResponse(
-          `/v1/games/${selectedGame.id}/versions/${ver.id}/blobs/${missing.sha256}`,
-          { method: "PUT", raw: true, body: buffersBySha.get(missing.sha256) },
-          (res) => res.json(),
-        );
-      }
+      const missingList = ver.missingBlobs || [];
+      const totalMissingBytes = missingList.reduce((acc, m) => acc + (m.size || 0), 0);
+      let completedCount = 0;
+      let completedBytes = 0;
+      let cursor = 0;
+      const workerCount = Math.min(4, missingList.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < missingList.length) {
+            const idx = cursor;
+            cursor += 1;
+            const missing = missingList[idx];
+            const srcFile = filesBySha.get(missing.sha256);
+            if (!srcFile) throw new Error(`本地分块缺失：${missing.sha256}`);
+            const chunkBuf = await srcFile.arrayBuffer();
+            await withResponse(
+              `/v1/games/${selectedGame.id}/versions/${ver.id}/blobs/${missing.sha256}`,
+              { method: "PUT", raw: true, body: chunkBuf },
+              (res) => res.json(),
+            );
+            completedCount += 1;
+            completedBytes += chunkBuf.byteLength;
+            setBanner(
+              `正在 4 路并发上传缺失分块 ${completedCount}/${missingList.length}（${formatBytes(completedBytes)} / ${formatBytes(totalMissingBytes)}）…`,
+            );
+          }
+        }),
+      );
       const opSub = operationKey("version:submit", { v: ver.id, rev: ver.revision });
       await api(`/v1/games/${selectedGame.id}/versions/${ver.id}/submit`, {
         method: "POST",
         key: opSub.key,
         body: { revision: ver.revision },
       });
-      setBanner(`版本 ${ver.label} 分块去重上传并提审完成！`, "success");
+      setBanner(
+        `版本 ${ver.label} 去重上传并提审完成（新传 ${missingList.length} 块，去重复用 ${Math.max(0, filesBySha.size - missingList.length)} 块）！`,
+        "success",
+      );
       await loadOwnerVersions(selectedGame.id);
     } catch (err) {
       setBanner(`上传或提审失败：${err.message}`, "error");

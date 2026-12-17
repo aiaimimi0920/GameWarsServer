@@ -36,6 +36,7 @@ interface FeedRow {
   boot_files_json: string;
   overview_clip_json: string | null;
   slices_json: string;
+  files_json: string;
   published_at: number;
 }
 
@@ -70,9 +71,19 @@ function mapFeedRow(row: FeedRow) {
       : null,
     climaxSlices: slices,
     defaultSliceId: String(slices[0]?.id ?? ""),
+    files: JSON.parse(row.files_json),
     publishedAt: row.published_at,
   };
 }
+
+const FEED_FILES_SQL = `COALESCE((
+  SELECT json_group_array(json_object('path', f.path, 'sha256', f.sha256, 'size', f.size))
+  FROM (
+    SELECT path, sha256, size FROM game_version_files
+    WHERE version_id = v.id
+    ORDER BY path ASC
+  ) f
+), '[]')`;
 
 const FEED_SLICES_SQL = `COALESCE((
   SELECT json_group_array(json_object(
@@ -142,7 +153,7 @@ export async function listGameFeed(db: D1Database, url: URL): Promise<Response> 
         `SELECT p.id AS publication_id, g.id AS game_id, v.id AS version_id, g.slug,
                 v.label, v.title, v.summary, v.orientation, v.controls_json, v.entry_path,
                 v.total_bytes, v.file_count, v.boot_files_json, v.overview_clip_json,
-                ${FEED_SLICES_SQL} AS slices_json, p.published_at
+                ${FEED_SLICES_SQL} AS slices_json, ${FEED_FILES_SQL} AS files_json, p.published_at
          FROM game_publications p
          JOIN games g ON g.id = p.game_id
          JOIN game_versions v ON v.id = p.version_id
@@ -171,7 +182,7 @@ export async function getPublicGameFeedItem(db: D1Database, pubId: string): Prom
         `SELECT p.id AS publication_id, g.id AS game_id, v.id AS version_id, g.slug,
                 v.label, v.title, v.summary, v.orientation, v.controls_json, v.entry_path,
                 v.total_bytes, v.file_count, v.boot_files_json, v.overview_clip_json,
-                ${FEED_SLICES_SQL} AS slices_json, p.published_at
+                ${FEED_SLICES_SQL} AS slices_json, ${FEED_FILES_SQL} AS files_json, p.published_at
          FROM game_publications p
          JOIN games g ON g.id = p.game_id
          JOIN game_versions v ON v.id = p.version_id

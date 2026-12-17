@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "gamewars-server",
   "name": "GameWars Server",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "entrypoint": "springbok.ps1",
   "runtime": { "runner": "windows-2025", "powershell": "5.1", "python": "3.12", "node": "22" },
   "actions": {

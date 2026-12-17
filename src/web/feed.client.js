@@ -1,6 +1,7 @@
 import { api, connected } from "./api.client.js";
 import {
   bindFeedAuthHeader,
+  bindFeedGestures,
   bindFeedKeyboard,
   createFeedHeader,
   createSocialCard,
@@ -214,6 +215,7 @@ function bootFeed() {
     }
     capsule.hidden = true;
     iframeHost.hidden = true;
+    bridge.resetSession();
     activeIframe?.setAttribute("src", "about:blank");
     iframeHost.replaceChildren();
     activeIframe = null;
@@ -373,6 +375,12 @@ function bootFeed() {
       paintCurrentCard();
     },
     onPlaySlice: () => launchGame("slice"),
+    onStepGame: (d) => void stepGame(d),
+    onStepClip: stepClip,
+  });
+  bindFeedGestures({
+    viewport,
+    isPlaying: () => playing,
     onStepGame: (d) => void stepGame(d),
     onStepClip: stepClip,
   });

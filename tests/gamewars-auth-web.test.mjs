@@ -3,6 +3,10 @@ import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { secretRange } from "../scripts/ci-secret-range.mjs";
+import {
+  attachGameWarsHostBridge,
+  GAMEWARS_BRIDGE_PROTOCOL,
+} from "../src/web/game-bridge.client.js";
 import { fixture } from "./fixture.mjs";
 import { hostWorker } from "./worker-fixture.mjs";
 
@@ -73,6 +77,120 @@ test("内置 Web 静态资源 ETag/304、CSP 护栏、IPv6 /64 限流与 CI 秘�
     assert.throws(() => secretRange("push", "", head, () => true), /CI_BASE_REQUIRED/);
   } finally {
     await f.dispose();
+  }
+});
+
+test("Web 宿主 gamewars-bridge-v1 MessageChannel 专属端口握手、sessionId 绑定与存档增删查闭环", async () => {
+  const listeners = new Map();
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  globalThis.window = {
+    location: { origin: "https://gamewars.aiaimimi.com" },
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+  };
+  globalThis.document = {
+    hidden: false,
+    addEventListener() {},
+  };
+
+  try {
+    const fakeIframe = { contentWindow: {} };
+    let readyFired = false;
+    const bridge = attachGameWarsHostBridge({
+      getSession: () => ({
+        iframe: fakeIframe,
+        gameId: "game-1",
+        mode: "slice",
+        sliceId: "boss-1",
+        title: "狂暴机械龙",
+        loadoutTags: ["双刀"],
+        presetPath: "",
+        presetUrl: "",
+        allowCloudSave: true,
+      }),
+      onReady: () => {
+        readyFired = true;
+      },
+    });
+
+    const channel = new MessageChannel();
+    const received = [];
+    const waitType = (expected) =>
+      new Promise((resolve) => {
+        const check = () => {
+          const idx = received.findIndex((m) => m.type === expected);
+          if (idx >= 0) resolve(received.splice(idx, 1)[0]);
+        };
+        channel.port1.onmessage = (evt) => {
+          received.push(evt.data);
+          check();
+        };
+        check();
+      });
+    channel.port1.start();
+
+    const initWait = waitType("gamewars:init");
+    await listeners.get("message")({
+      source: fakeIframe.contentWindow,
+      data: { protocol: GAMEWARS_BRIDGE_PROTOCOL, type: "gamewars:sdk-hello" },
+      ports: [channel.port2],
+    });
+    const initMsg = await initWait;
+    assert.match(initMsg.sessionId, /^web-/);
+    assert.equal(initMsg.context.sessionId, initMsg.sessionId);
+    assert.equal(initMsg.context.sliceId, "boss-1");
+
+    channel.port1.postMessage({
+      protocol: GAMEWARS_BRIDGE_PROTOCOL,
+      sessionId: initMsg.sessionId,
+      type: "gamewars:ready",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(readyFired, true);
+
+    const saveWait = waitType("gamewars:save:ack");
+    channel.port1.postMessage({
+      protocol: GAMEWARS_BRIDGE_PROTOCOL,
+      sessionId: initMsg.sessionId,
+      type: "gamewars:save",
+      reqId: "r1",
+      slot: "slotA",
+      data: { level: 9 },
+    });
+    const saveAck = await saveWait;
+    assert.equal(saveAck.ok, true);
+    assert.equal(saveAck.revision, 1);
+
+    const listWait = waitType("gamewars:list-saves:ack");
+    channel.port1.postMessage({
+      protocol: GAMEWARS_BRIDGE_PROTOCOL,
+      sessionId: initMsg.sessionId,
+      type: "gamewars:list-saves",
+      reqId: "r2",
+    });
+    const listAck = await listWait;
+    assert.equal(listAck.items.length, 1);
+    assert.equal(listAck.items[0].slot, "slotA");
+
+    const delWait = waitType("gamewars:delete-save:ack");
+    channel.port1.postMessage({
+      protocol: GAMEWARS_BRIDGE_PROTOCOL,
+      sessionId: initMsg.sessionId,
+      type: "gamewars:delete-save",
+      reqId: "r3",
+      slot: "slotA",
+    });
+    const delAck = await delWait;
+    assert.equal(delAck.ok, true);
+    assert.equal(delAck.deleted, true);
+
+    bridge.resetSession();
+    channel.port1.close();
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
   }
 });
 
