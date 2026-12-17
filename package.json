@@ -1,0 +1,33 @@
+{
+  "name": "@gamewars/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "trial": "node scripts/local-trial.mjs",
+    "dev": "wrangler dev --local --persist-to ../../linshi/gamewars-server-local-v1",
+    "db:local": "wrangler d1 migrations apply DB --local --persist-to ../../linshi/gamewars-server-local-v1",
+    "pack:game": "node scripts/pack-game.mjs",
+    "check": "biome check src tests scripts .sba/manifest.json .sba/deployment.json package.json tsconfig.json biome.json wrangler.jsonc",
+    "format": "biome check --write src tests scripts .sba/manifest.json .sba/deployment.json package.json tsconfig.json biome.json wrangler.jsonc",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run-tests.mjs",
+    "sizecheck": "node scripts/check-source.mjs",
+    "audit": "pnpm audit --audit-level=low",
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "jose": "6.2.12"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.15",
+    "@cloudflare/workers-types": "5.20261004.1",
+    "miniflare": "5.20261001.0-alpha",
+    "typescript": "5.9.3",
+    "wrangler": "4.147.0"
+  }
+}

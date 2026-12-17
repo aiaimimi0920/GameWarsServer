@@ -1,0 +1,304 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { inspectMp4BufferDurationMs, packGameDirectory } from "../scripts/pack-game.mjs";
+import { artifactRoot } from "../scripts/source-scope.mjs";
+import { fixture } from "./fixture.mjs";
+
+export function syntheticMp4(durationMs, timescale = 1000) {
+  const ftyp = Buffer.alloc(20);
+  ftyp.writeUInt32BE(20, 0);
+  ftyp.write("ftypisom", 4, "ascii");
+  ftyp.writeUInt32BE(0, 12);
+  ftyp.write("isom", 16, "ascii");
+
+  const mdat = Buffer.alloc(24);
+  mdat.writeUInt32BE(24, 0);
+  mdat.write("mdat", 4, "ascii");
+
+  const mvhdPayload = Buffer.alloc(100);
+  mvhdPayload[0] = 0;
+  mvhdPayload.writeUInt32BE(timescale, 12);
+  mvhdPayload.writeUInt32BE(Math.round((durationMs * timescale) / 1000), 16);
+
+  const mvhd = Buffer.alloc(8 + mvhdPayload.length);
+  mvhd.writeUInt32BE(mvhd.length, 0);
+  mvhd.write("mvhd", 4, "ascii");
+  mvhdPayload.copy(mvhd, 8);
+
+  const moov = Buffer.alloc(8 + mvhd.length);
+  moov.writeUInt32BE(moov.length, 0);
+  moov.write("moov", 4, "ascii");
+  mvhd.copy(moov, 8);
+
+  return Buffer.concat([ftyp, mdat, moov]);
+}
+
+function sha256(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+export function buildTestGameBlobs({ secondSlice = true, clipDurationMs = 12_000 } = {}) {
+  const html = Buffer.from("<!doctype html><script src='./game.js'></script>");
+  const js = Buffer.from("console.log('gamewars-ready');");
+  const preset1 = Buffer.from(JSON.stringify({ weapon: "dual-thunder" }));
+  const preset2 = Buffer.from(JSON.stringify({ weapon: "quad-drones" }));
+  const clipOverview = syntheticMp4(12_000);
+  const clip1 = syntheticMp4(clipDurationMs);
+  const clip2 = syntheticMp4(11_500);
+
+  const rawMap = new Map([
+    ["index.html", html],
+    ["game.js", js],
+    ["clips/overview.mp4", clipOverview],
+    ["clips/slice-1.mp4", clip1],
+    ["slices/slice-1.json", preset1],
+  ]);
+  if (secondSlice) {
+    rawMap.set("clips/slice-2.mp4", clip2);
+    rawMap.set("slices/slice-2.json", preset2);
+  }
+
+  const files = [];
+  const bySha = new Map();
+  for (const [p, buf] of rawMap) {
+    const hash = sha256(buf);
+    files.push({ path: p, sha256: hash, size: buf.length });
+    bySha.set(hash, buf);
+  }
+
+  const climaxSlices = [
+    {
+      id: "boss-thunder",
+      title: "狂暴机械龙 · 雷鸣双刀",
+      loadoutTags: ["传说雷鸣双刀", "无限瞬步芯片"],
+      clipPath: "clips/slice-1.mp4",
+      durationMs: Math.min(15_000, Math.max(10_000, clipDurationMs)),
+      preloadFiles: ["slices/slice-1.json"],
+      presetPath: "slices/slice-1.json",
+    },
+  ];
+  if (secondSlice) {
+    climaxSlices.push({
+      id: "siege-drones",
+      title: "防空甲板 · 四联浮游炮",
+      loadoutTags: ["四联激光浮游炮", "时间缓速力场"],
+      clipPath: "clips/slice-2.mp4",
+      durationMs: 11_500,
+      preloadFiles: ["slices/slice-2.json"],
+      presetPath: "slices/slice-2.json",
+    });
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    slug: "sky-blade-test",
+    title: "浮空刃城测试版",
+    summary: "爽点直达双切片验证",
+    orientation: "landscape",
+    controls: ["touch", "keyboard"],
+    entry: "index.html",
+    bootFiles: ["index.html", "game.js"],
+    overviewClip: {
+      title: "世界观概览",
+      clipPath: "clips/overview.mp4",
+      durationMs: 12_000,
+    },
+    climaxSlices,
+  };
+
+  return { manifest, files, bySha };
+}
+
+async function putBlob(f, gameId, verId, hash, bytes, principal = "user:alice") {
+  const token = await f.token(principal);
+  const res = await f.mf.dispatchFetch(
+    `http://localhost/v1/games/${gameId}/versions/${verId}/blobs/${hash}`,
+    {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/octet-stream",
+        "content-length": String(bytes.length),
+      },
+      body: bytes,
+    },
+  );
+  return { status: res.status, body: await res.json() };
+}
+
+test("pack:game 校验 gamewars.game.json 与 10–15s MP4 二进制容器", async () => {
+  assert.equal(inspectMp4BufferDurationMs(syntheticMp4(12_300)), 12_300);
+  assert.throws(
+    () => inspectMp4BufferDurationMs(syntheticMp4(8_500)),
+    /CLIP_DURATION_OUT_OF_RANGE/,
+  );
+  assert.throws(
+    () => inspectMp4BufferDurationMs(syntheticMp4(16_200)),
+    /CLIP_DURATION_OUT_OF_RANGE/,
+  );
+  assert.throws(
+    () => inspectMp4BufferDurationMs(Buffer.from("not-a-valid-mp4-container-payload")),
+    /INVALID_CLIP_MP4/,
+  );
+
+  const sampleDir = await mkdtemp(path.join(artifactRoot, "gamewars-pack-test-"));
+  await mkdir(path.join(sampleDir, "clips"), { recursive: true });
+  await mkdir(path.join(sampleDir, "slices"), { recursive: true });
+  const bundle = buildTestGameBlobs({ secondSlice: false });
+  await writeFile(path.join(sampleDir, "gamewars.game.json"), JSON.stringify(bundle.manifest));
+  for (const file of bundle.files) {
+    await writeFile(path.join(sampleDir, file.path), bundle.bySha.get(file.sha256));
+  }
+  const packed = await packGameDirectory(sampleDir);
+  assert.equal(packed.manifest.slug, "sky-blade-test");
+  assert.equal(packed.sliceSummaries.length, 1);
+  assert.ok(packed.sliceSummaries[0].preloadBytes <= 26_214_400);
+});
+
+test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 CSP、Range 206 与即时下架", async () => {
+  const f = await fixture();
+  try {
+    const created = await f.request("POST", "/v1/games", {
+      slug: "sky-blade-test",
+      title: "浮空刃城测试版",
+      summary: "爽点直达双切片验证",
+      orientation: "landscape",
+      controls: ["touch", "keyboard"],
+    });
+    assert.equal(created.status, 201);
+    const gameId = created.body.id;
+
+    const bundle = buildTestGameBlobs();
+    const ver = await f.request("POST", `/v1/games/${gameId}/versions`, {
+      label: "v1.0.0",
+      gameRevision: created.body.revision,
+      manifest: bundle.manifest,
+      files: bundle.files,
+    });
+    assert.equal(ver.status, 201);
+    const verId = ver.body.id;
+    assert.equal(ver.body.missingBlobs.length, bundle.bySha.size);
+
+    for (const [hash, bytes] of bundle.bySha) {
+      const uploaded = await putBlob(f, gameId, verId, hash, bytes);
+      assert.equal(uploaded.status, 200);
+      assert.equal(uploaded.body.deduplicated, false);
+    }
+    // 重复上传同一块直接命中去重
+    const firstHash = [...bundle.bySha.keys()][0];
+    const dedup = await putBlob(f, gameId, verId, firstHash, bundle.bySha.get(firstHash));
+    assert.equal(dedup.status, 200);
+    assert.equal(dedup.body.deduplicated, true);
+
+    const submitted = await f.request("POST", `/v1/games/${gameId}/versions/${verId}/submit`, {
+      revision: ver.body.revision,
+    });
+    assert.equal(submitted.status, 200);
+    assert.equal(submitted.body.state, "pending_review");
+
+    // 禁止自审
+    const selfReview = await f.request(
+      "POST",
+      `/v1/game-versions/${verId}/review`,
+      {
+        revision: submitted.body.revision,
+        decision: "approved",
+        reason: "self",
+        verifiedSliceIds: ["boss-thunder", "siege-drones"],
+      },
+      { principal: "user:alice" },
+    );
+    assert.equal(selfReview.status, 403);
+
+    // 签发预览能力票据
+    const ticketRes = await f.request(
+      "POST",
+      `/v1/game-versions/${verId}/preview-tickets`,
+      undefined,
+      { principal: "user:reviewer-1" },
+    );
+    assert.equal(ticketRes.status, 201);
+    const previewHtml = await f.request("GET", ticketRes.body.entryUrl, undefined, { token: null });
+    assert.equal(previewHtml.status, 200);
+    assert.match(
+      previewHtml.headers.get("content-security-policy") ?? "",
+      /^sandbox allow-scripts;/,
+    );
+
+    // 漏验爽点拒绝批准
+    const partialReview = await f.request(
+      "POST",
+      `/v1/game-versions/${verId}/review`,
+      {
+        revision: submitted.body.revision,
+        decision: "approved",
+        reason: "只测了一个切片",
+        verifiedSliceIds: ["boss-thunder"],
+      },
+      { principal: "user:reviewer-1" },
+    );
+    assert.equal(partialReview.status, 422);
+    assert.equal(partialReview.body.error, "SLICE_VERIFICATION_REQUIRED");
+
+    const approved = await f.request(
+      "POST",
+      `/v1/game-versions/${verId}/review`,
+      {
+        revision: submitted.body.revision,
+        decision: "approved",
+        reason: "两个爽点实机首帧与短片完全一致",
+        verifiedSliceIds: ["boss-thunder", "siege-drones"],
+      },
+      { principal: "user:reviewer-1" },
+    );
+    assert.equal(approved.status, 200);
+    assert.equal(approved.body.state, "approved");
+
+    const published = await f.request("POST", `/v1/game-versions/${verId}/publish`, {
+      revision: approved.body.revision,
+    });
+    assert.equal(published.status, 200);
+    const pubId = published.body.id;
+
+    const feed = await f.request("GET", "/v1/games/feed?limit=10", undefined, { token: null });
+    assert.equal(feed.status, 200);
+    assert.equal(feed.body.items.length, 1);
+    assert.equal(feed.body.items[0].publicationId, pubId);
+
+    // 检验沙箱头、GameWars SHA256 头与 Range 206
+    const entryRes = await f.request("GET", `/v1/games/play/${pubId}/index.html`, undefined, {
+      token: null,
+    });
+    assert.equal(entryRes.status, 200);
+    assert.ok(entryRes.headers.get("x-gamewars-content-sha256"));
+    assert.match(entryRes.headers.get("content-security-policy") ?? "", /^sandbox allow-scripts;/);
+
+    const rangeRes = await f.mf.dispatchFetch(
+      `http://localhost/v1/games/play/${pubId}/clips/slice-1.mp4`,
+      { headers: { range: "bytes=0-19" } },
+    );
+    assert.equal(rangeRes.status, 206);
+    assert.equal((await rangeRes.arrayBuffer()).byteLength, 20);
+
+    // 即时下架后回源立即 404
+    const unlisted = await f.request("POST", `/v1/game-publications/${pubId}/unlist`, {
+      revision: published.body.revision,
+    });
+    assert.equal(unlisted.status, 200);
+    assert.equal(
+      (await f.request("GET", `/v1/games/play/${pubId}/index.html`, undefined, { token: null }))
+        .status,
+      404,
+    );
+    assert.equal(
+      (await f.request("GET", "/v1/games/feed?limit=10", undefined, { token: null })).body.items
+        .length,
+      0,
+    );
+  } finally {
+    await f.dispose();
+  }
+});

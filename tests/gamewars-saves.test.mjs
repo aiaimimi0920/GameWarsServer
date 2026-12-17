@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fixture } from "./fixture.mjs";
+import { hostWorker } from "./worker-fixture.mjs";
+
+test("跨五端 CAS 云存档读写、冲突拦截与并发写保护唯一赢家 R2 对象", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const game = await f.request("POST", "/v1/games", {
+      slug: "concurrent-save",
+      title: "并发存档测试",
+      summary: "跨五端 CAS 同步",
+      orientation: "landscape",
+      controls: ["touch"],
+    });
+    assert.equal(game.status, 201);
+    const savePath = `/v1/me/games/${game.body.id}/saves/checkpoint`;
+
+    const initial = await f.request("GET", savePath);
+    assert.equal(initial.status, 200);
+    assert.equal(initial.body.revision, 0);
+    assert.equal(initial.body.data, null);
+
+    const token = await f.token();
+    const worker = await hostWorker();
+    const keys = [];
+    const { promise, resolve } = Promise.withResolvers();
+    const timer = setTimeout(resolve, 3000);
+    const env = {
+      ...f.env,
+      OBJECTS: {
+        async put(key, bytes, options) {
+          const result = await f.bucket.put(key, bytes, options);
+          keys.push(key);
+          if (keys.length === 2) resolve();
+          await promise;
+          return result;
+        },
+        delete: (...args) => f.bucket.delete(...args),
+      },
+    };
+
+    const values = [{ score: 101 }, { score: 202 }];
+    let responses;
+    try {
+      responses = await Promise.all(
+        values.map((data) =>
+          worker.fetch(
+            new Request(`https://gamewars.test${savePath}`, {
+              method: "PUT",
+              headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+              body: JSON.stringify({ expectedRevision: 0, clientPlatform: "android", data }),
+            }),
+            env,
+          ),
+        ),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    assert.equal(new Set(keys).size, 2);
+    assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
+    const winner = responses.findIndex((r) => r.status === 200);
+    const ack = await responses[winner].json();
+
+    const read = await f.request("GET", savePath);
+    assert.equal(read.status, 200);
+    assert.equal(read.body.revision, 1);
+    assert.equal(read.body.sha256, ack.sha256);
+    assert.deepEqual(read.body.data, values[winner]);
+    assert.equal((await f.bucket.list({ prefix: "game-saves/" })).objects.length, 1);
+
+    // 后续以旧 revision 写入返回 409 SAVE_REVISION_CONFLICT
+    const stale = await f.request("PUT", savePath, {
+      expectedRevision: 0,
+      clientPlatform: "pc",
+      data: { score: 999 },
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.error, "SAVE_REVISION_CONFLICT");
+    assert.equal(stale.body.currentRevision, 1);
+  } finally {
+    await f.dispose();
+  }
+});

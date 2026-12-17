@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="GameWars：分片秒玩游戏流，刷到爽点第 1 秒满配直达，跨五端云存档实时同步。">
+    <title>GameWars · 即刷即玩分片游戏平台</title>
+    <link rel="icon" type="image/svg+xml" href="/gamewars.svg">
+    <link rel="stylesheet" href="/style.css">
+    <link rel="stylesheet" href="/feed.css">
+    <link rel="modulepreload" href="/api.client.js">
+    <link rel="modulepreload" href="/game-bridge.client.js">
+    <link rel="modulepreload" href="/feed-social.client.js">
+    <script type="module" src="/feed.client.js"></script>
+  </head>
+  <body>
+    <header class="gw-header">
+      <div class="gw-topline">
+        <a class="gw-brand" href="/" aria-label="GameWars 首页">
+          <img src="/gamewars.svg" width="34" height="34" alt="">
+          <span>GameWars<small>即刷即玩 · 爽点第 1 秒满配开战</small></span>
+        </a>
+        <form id="feed-search-form" class="gw-search">
+          <label class="sr-only" for="feed-query">搜索游戏名称或卖点</label>
+          <input id="feed-query" type="search" maxlength="100" placeholder="搜索分片秒玩游戏…">
+          <button type="submit">搜索</button>
+        </form>
+        <div class="gw-account">
+          <span id="session-status" class="session-pill" role="status">正在读取登录状态…</span>
+          <a id="workspace-link" href="/workspace">创作者与审核台 ↗</a>
+          <form id="login-form" action="/auth/login" method="post" hidden>
+            <button type="submit" class="primary">登录 NAccount</button>
+          </form>
+          <button id="logout-btn" type="button" hidden>退出登录</button>
+        </div>
+      </div>
+    </header>
+    <p id="status-banner" class="status-banner" role="status">正在连接 GameWars 分片游戏流…</p>
+    <main class="gw-main">
+      <section id="game-feed" aria-labelledby="store-game-feed-title"></section>
+    </main>
+  </body>
+</html>

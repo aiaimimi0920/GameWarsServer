@@ -1,0 +1,233 @@
+:root {
+  color-scheme: dark;
+  --yellow: #d9ff38;
+  --yellow-ink: #0d1204;
+  --yellow-soft: color-mix(in srgb, #d9ff38 13%, #141a22);
+  --yellow-line: color-mix(in srgb, #d9ff38 44%, rgb(255 255 255 / 12%));
+  --green: #22c55e;
+  --green-soft: color-mix(in srgb, #22c55e 14%, #141a22);
+  --info: #38bdf8;
+  --amber: #eab308;
+  --danger: #f43f5e;
+  --bg: #080a0e;
+  --rail: #0b0e13;
+  --surface: #0f1319;
+  --panel: #141a22;
+  --panel-hi: #1a222d;
+  --control: #151c25;
+  --hover: #1d2632;
+  --text: #f4f5ee;
+  --paper-dim: #c3c9c2;
+  --muted: #8b949e;
+  --line: rgb(255 255 255 / 11%);
+  --line-strong: rgb(255 255 255 / 20%);
+  --radius-sm: 4px;
+  --radius-md: 5px;
+  --radius-lg: 6px;
+  --shadow-card-hover: 3px 3px 0 var(--yellow);
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px / 1.58 var(--font-sans);
+}
+
+a {
+  color: var(--paper-dim);
+  text-underline-offset: 3px;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.gw-header {
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  padding: 10px 24px;
+}
+
+.gw-topline {
+  max-width: 1280px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.gw-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: var(--text);
+  font-weight: 800;
+  font-size: 1.15rem;
+  letter-spacing: -0.02em;
+}
+
+.gw-brand small {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.gw-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 260px;
+  max-width: 420px;
+}
+
+.gw-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-pill {
+  font-size: 12px;
+  color: var(--paper-dim);
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.kicker {
+  display: inline-block;
+  color: var(--yellow);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  margin-bottom: 4px;
+}
+
+.muted {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+label {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--paper-dim);
+}
+
+input,
+select,
+textarea,
+button {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  padding: 7px 12px;
+  background: var(--control);
+  color: var(--text);
+  font: inherit;
+  max-width: 100%;
+}
+
+input,
+select,
+textarea {
+  margin-top: 5px;
+  width: 100%;
+}
+
+.gw-search input {
+  width: 100%;
+  margin: 0;
+}
+
+button {
+  cursor: pointer;
+  width: auto;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+button:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--yellow-line);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: var(--yellow);
+  color: var(--yellow-ink);
+  border-color: var(--yellow);
+  font-weight: 700;
+}
+
+button.danger {
+  background: color-mix(in srgb, var(--danger) 18%, var(--control));
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line-strong));
+  color: #fecdd3;
+}
+
+.status-banner {
+  max-width: 1280px;
+  margin: 12px auto 0;
+  padding: 8px 14px;
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--paper-dim);
+  font-size: 13px;
+}
+
+.status-banner[data-tone="error"] {
+  border-color: var(--danger);
+  color: #fecdd3;
+}
+
+.status-banner[data-tone="success"] {
+  border-color: var(--green);
+  color: #bbf7d0;
+}

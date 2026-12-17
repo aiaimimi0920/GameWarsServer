@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="GameWars 创作者与独立审核工作台：1 GiB 分片去重上传、爽点短片与实机首帧并排核验。">
+    <title>工作台 · GameWars</title>
+    <link rel="icon" type="image/svg+xml" href="/gamewars.svg">
+    <link rel="stylesheet" href="/style.css">
+    <link rel="stylesheet" href="/workspace.css">
+    <link rel="modulepreload" href="/api.client.js">
+    <link rel="modulepreload" href="/game-bridge.client.js">
+    <link rel="modulepreload" href="/workspace-review.client.js">
+    <script type="module" src="/workspace.client.js"></script>
+  </head>
+  <body>
+    <header class="gw-header">
+      <div class="gw-topline">
+        <a class="gw-brand" href="/" aria-label="返回 GameWars 秒玩流">
+          <img src="/gamewars.svg" width="34" height="34" alt="">
+          <span>GameWars 工作台<small>创作者分片上传 · 爽点并排审核</small></span>
+        </a>
+        <div class="gw-account">
+          <span id="ws-session" class="session-pill" role="status">正在读取登录状态…</span>
+          <a href="/">← 返回秒玩大厅</a>
+          <form id="ws-login" action="/auth/login?returnTo=workspace" method="post" hidden>
+            <button type="submit" class="primary">登录 NAccount</button>
+          </form>
+          <button id="ws-logout" type="button" hidden>退出登录</button>
+        </div>
+      </div>
+    </header>
+    <p id="ws-banner" class="status-banner" role="status">请先核对登录会话或配置测试令牌。</p>
+    <main class="wb-wrap">
+      <section id="creator-profile-stage" class="wb-panel"></section>
+      <section id="game-stage"></section>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 3,
+  "id": "gamewars-server",
+  "name": "GameWars Server",
+  "version": "0.1.0",
+  "entrypoint": "springbok.ps1",
+  "runtime": { "runner": "windows-2025", "powershell": "5.1", "python": "3.12", "node": "22" },
+  "actions": {
+    "deploy": { "timeoutSeconds": 1800 },
+    "update": { "timeoutSeconds": 1800 },
+    "verify": { "timeoutSeconds": 180 },
+    "preview": { "timeoutSeconds": 60 },
+    "destroy-preview": { "timeoutSeconds": 60 }
+  },
+  "secrets": ["CLOUDFLARE_API_TOKEN"]
+}

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>GameWars</title>
+  <rect x="4" y="4" width="56" height="56" rx="12" fill="#0f1319" stroke="#d9ff38" stroke-width="3"/>
+  <path d="M18 27h8v-6h6v6h8l5 12-5 6h-7l-4-5h-6l-4 5h-7l-5-6 6-12Z" fill="#d9ff38"/>
+  <rect x="21" y="31" width="6" height="2.5" rx="1" fill="#0d1204"/>
+  <rect x="22.75" y="29.25" width="2.5" height="6" rx="1" fill="#0d1204"/>
+  <circle cx="38" cy="31" r="2" fill="#0d1204"/>
+  <circle cx="42.5" cy="34.5" r="2" fill="#0d1204"/>
+  <path d="M34 12l-5 10h6l-3 8 9-11h-6l3-7h-4Z" fill="#22c55e"/>
+</svg>

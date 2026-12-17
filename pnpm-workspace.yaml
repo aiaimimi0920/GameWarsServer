@@ -1,0 +1,9 @@
+packages:
+  - .
+onlyBuiltDependencies:
+  - esbuild
+  - workerd
+overrides:
+  "miniflare>sharp": 0.35.5
+  "miniflare>undici": 7.30.2
+  "miniflare>ws": 8.23.0

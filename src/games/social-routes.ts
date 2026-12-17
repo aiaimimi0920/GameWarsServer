@@ -1,0 +1,111 @@
+import { exactFields, HttpError, json, readJson, uuid } from "../http";
+import {
+  creatorWorks,
+  gameSocial,
+  isCreatorId,
+  isSocialKind,
+  ownCreator,
+  setGameSocial,
+  socialLibrary,
+  updateCreator,
+} from "./social";
+
+function noQuery(url: URL) {
+  if (url.search) throw new HttpError(400, "INVALID_QUERY");
+}
+
+function page(url: URL, withKind = false) {
+  for (const [key] of url.searchParams) {
+    if (
+      !(key === "after" || key === "limit" || (withKind && key === "kind")) ||
+      url.searchParams.getAll(key).length !== 1
+    ) {
+      throw new HttpError(400, "INVALID_QUERY");
+    }
+  }
+  const after = url.searchParams.get("after") ?? "";
+  const rawLimit = url.searchParams.get("limit") ?? "20";
+  if ((after && !uuid.test(after)) || !/^[1-9]\d?$/.test(rawLimit) || Number(rawLimit) > 30) {
+    throw new HttpError(400, "INVALID_PAGE");
+  }
+  return { after, limit: Number(rawLimit) };
+}
+
+function publicationId(id: string) {
+  if (!uuid.test(id)) throw new HttpError(404, "NOT_FOUND");
+  return id;
+}
+
+function hasControlCharacters(text: string, multiline = false) {
+  for (const char of text) {
+    const code = char.charCodeAt(0);
+    if (multiline && (code === 9 || code === 10 || code === 13)) continue;
+    if (code < 32 || (code >= 127 && code <= 159)) return true;
+  }
+  return false;
+}
+
+export async function publicGameSocialRoutes(request: Request, db: D1Database) {
+  if (request.method !== "GET") return null;
+  const url = new URL(request.url);
+  const social = /^\/v1\/games\/feed\/([^/]+)\/social$/.exec(url.pathname);
+  if (social) {
+    noQuery(url);
+    return json(await gameSocial(db, publicationId(social[1] ?? ""), null));
+  }
+  const author = /^\/v1\/games\/creators\/([^/]+)$/.exec(url.pathname);
+  if (author) {
+    const id = author[1] ?? "";
+    if (!isCreatorId(id)) throw new HttpError(404, "NOT_FOUND");
+    const { after, limit } = page(url);
+    return json(await creatorWorks(db, id, after, limit));
+  }
+  return null;
+}
+
+export async function privateGameSocialRoutes(request: Request, db: D1Database, principal: string) {
+  const url = new URL(request.url);
+  const { pathname } = url;
+  if (pathname === "/v1/me/game-creator") {
+    noQuery(url);
+    if (request.method === "GET") return json({ creator: await ownCreator(db, principal) });
+    if (request.method === "PUT") {
+      const body = await readJson(request);
+      exactFields(body, ["displayName", "bio"]);
+      if (
+        typeof body.displayName !== "string" ||
+        body.displayName.trim().length < 1 ||
+        body.displayName.trim().length > 48 ||
+        hasControlCharacters(body.displayName) ||
+        typeof body.bio !== "string" ||
+        body.bio.trim().length > 200 ||
+        hasControlCharacters(body.bio, true)
+      ) {
+        throw new HttpError(400, "INVALID_CREATOR_PROFILE");
+      }
+      const creator = await updateCreator(db, principal, body.displayName.trim(), body.bio.trim());
+      return json({ creator });
+    }
+  }
+  if (pathname === "/v1/me/game-social" && request.method === "GET") {
+    const { after, limit } = page(url, true);
+    const kind = url.searchParams.get("kind") ?? "";
+    if (!isSocialKind(kind)) throw new HttpError(400, "INVALID_GAME_SOCIAL_KIND");
+    return json(await socialLibrary(db, principal, kind, after, limit));
+  }
+  const social = /^\/v1\/me\/games\/([^/]+)\/social(?:\/([^/]+))?$/.exec(pathname);
+  if (social) {
+    noQuery(url);
+    const id = publicationId(social[1] ?? "");
+    const kind = social[2] ?? "";
+    if (!kind && request.method === "GET") return json(await gameSocial(db, id, principal));
+    if (isSocialKind(kind) && request.method === "PUT") {
+      const body = await readJson(request);
+      exactFields(body, ["enabled"]);
+      if (typeof body.enabled !== "boolean") throw new HttpError(400, "INVALID_GAME_SOCIAL_STATE");
+      return json(await setGameSocial(db, id, principal, kind, body.enabled));
+    }
+    throw new HttpError(404, "NOT_FOUND");
+  }
+  return null;
+}
