@@ -1,4 +1,9 @@
+import { bytesToHex } from "../traffic/cache";
 import { type NAccountEnv, naccountConfig } from "./naccount-config";
+
+const SHARED_ENCODER = new TextEncoder();
+const SHARED_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+let cachedSessionKey: { raw: string; key: CryptoKey } | undefined;
 
 export function authContext(env: NAccountEnv, purpose: string) {
   const { issuer, clientId, redirectUri } = naccountConfig(env);
@@ -10,21 +15,17 @@ export function sessionHash(env: NAccountEnv, value: string) {
 }
 
 export function randomSecret() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
+  return bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
 }
 
 export async function hash(value: string) {
-  const bytes = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)),
-  );
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  const digest = await crypto.subtle.digest("SHA-256", SHARED_ENCODER.encode(value));
+  return bytesToHex(new Uint8Array(digest));
 }
 
 export async function pkce(verifier: string) {
   const bytes = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)),
+    await crypto.subtle.digest("SHA-256", SHARED_ENCODER.encode(verifier)),
   );
   return btoa(String.fromCharCode(...bytes))
     .replaceAll("+", "-")
@@ -33,18 +34,22 @@ export async function pkce(verifier: string) {
 }
 
 async function encryptionKey(env: NAccountEnv) {
-  const bytes = Uint8Array.from((env.NACCOUNT_SESSION_KEY ?? "").match(/../g) ?? [], (v) =>
-    Number.parseInt(v, 16),
-  );
-  return crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+  const raw = env.NACCOUNT_SESSION_KEY ?? "";
+  if (cachedSessionKey && cachedSessionKey.raw === raw) {
+    return cachedSessionKey.key;
+  }
+  const bytes = Uint8Array.from(raw.match(/../g) ?? [], (v) => Number.parseInt(v, 16));
+  const key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+  cachedSessionKey = { raw, key };
+  return key;
 }
 
 export async function seal(env: NAccountEnv, value: string, context: string) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const data = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(context) },
+    { name: "AES-GCM", iv, additionalData: SHARED_ENCODER.encode(context) },
     await encryptionKey(env),
-    new TextEncoder().encode(value),
+    SHARED_ENCODER.encode(value),
   );
   return `${btoa(String.fromCharCode(...iv))}.${btoa(String.fromCharCode(...new Uint8Array(data)))}`;
 }
@@ -52,9 +57,9 @@ export async function seal(env: NAccountEnv, value: string, context: string) {
 export async function unseal(env: NAccountEnv, value: string, context: string) {
   const [iv, data] = value.split(".").map((v) => Uint8Array.from(atob(v), (c) => c.charCodeAt(0)));
   if (!iv || !data || iv.length !== 12) throw new Error("SESSION_CIPHERTEXT_INVALID");
-  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
+  return SHARED_DECODER.decode(
     await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(context) },
+      { name: "AES-GCM", iv, additionalData: SHARED_ENCODER.encode(context) },
       await encryptionKey(env),
       data,
     ),

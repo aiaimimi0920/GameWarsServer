@@ -70,7 +70,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext): Promis
 
   const publicGames = await publicGameRoutes(request, env, ctx);
   if (publicGames) return publicGames;
-  const publicSocial = await publicGameSocialRoutes(request, env.DB);
+  const publicSocial = await publicGameSocialRoutes(request, env.DB, env, ctx);
   if (publicSocial) return publicSocial;
 
   const principal = env.NACCOUNT_ISSUER

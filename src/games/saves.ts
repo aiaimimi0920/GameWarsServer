@@ -6,11 +6,15 @@ const SLOT_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const MAX_SAVE_JSON_BYTES = 512 * 1024;
 const MAX_SLOTS_PER_GAME = 16;
 const ALLOWED_PLATFORMS = new Set(["web", "ios", "android", "ipados", "android-tablet", "pc"]);
+const SAVE_ENCODER = new TextEncoder();
+const SAVE_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
 
 export async function sha256HexFromBytes(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy);
+  const view =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? (bytes as Uint8Array<ArrayBuffer>)
+      : new Uint8Array(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", view);
   return bytesToHex(new Uint8Array(digest));
 }
 
@@ -43,9 +47,7 @@ async function readBoundedSaveBody(request: Request): Promise<Record<string, unk
     offset += c.byteLength;
   }
   try {
-    const parsed: unknown = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(merged),
-    );
+    const parsed: unknown = JSON.parse(SAVE_DECODER.decode(merged));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
     return parsed as Record<string, unknown>;
   } catch {
@@ -138,12 +140,19 @@ export async function putGameSave(
   slot: string,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
-  let game: { id: string } | null;
+  let game: { id: string } | undefined;
+  let prev: { revision: number; object_key: string } | undefined;
   try {
-    game = await db
-      .prepare("SELECT id FROM games WHERE id = ? AND state = 'active'")
-      .bind(gameId)
-      .first<{ id: string }>();
+    const [gameBatch, prevBatch] = await db.batch([
+      db.prepare("SELECT id FROM games WHERE id = ? AND state = 'active'").bind(gameId),
+      db
+        .prepare(
+          "SELECT revision, object_key FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?",
+        )
+        .bind(principal, gameId, slot),
+    ]);
+    game = (gameBatch as D1Result<{ id: string }>).results[0];
+    prev = (prevBatch as D1Result<{ revision: number; object_key: string }>).results[0];
   } catch (error) {
     if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
     throw error;
@@ -163,27 +172,21 @@ export async function putGameSave(
   if (!ALLOWED_PLATFORMS.has(platform)) throw new HttpError(400, "INVALID_CLIENT_PLATFORM");
   if (body.data === undefined) throw new HttpError(400, "INVALID_SAVE_DATA");
 
-  const serialized = new TextEncoder().encode(JSON.stringify(body.data));
+  const serialized = SAVE_ENCODER.encode(JSON.stringify(body.data));
   if (serialized.byteLength < 1 || serialized.byteLength > MAX_SAVE_JSON_BYTES) {
     throw new HttpError(413, "SAVE_PAYLOAD_TOO_LARGE");
   }
-  const sha256 = await sha256HexFromBytes(serialized);
-  const principalHash = (await sha256HexFromBytes(new TextEncoder().encode(principal))).slice(
-    0,
-    24,
-  );
-  const nextRevision = body.expectedRevision + 1;
-  const objectKey = `game-saves/${principalHash}/${gameId}/${slot}/r${nextRevision}-${crypto.randomUUID()}`;
-  const now = Date.now();
-  const prev = await db
-    .prepare(
-      "SELECT revision, object_key FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?",
-    )
-    .bind(principal, gameId, slot)
-    .first<{ revision: number; object_key: string }>();
   if ((prev?.revision ?? 0) !== body.expectedRevision) {
     return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: prev?.revision ?? 0 }, 409);
   }
+  const [sha256, principalFullHash] = await Promise.all([
+    sha256HexFromBytes(serialized),
+    sha256HexFromBytes(SAVE_ENCODER.encode(principal)),
+  ]);
+  const principalHash = principalFullHash.slice(0, 24);
+  const nextRevision = body.expectedRevision + 1;
+  const objectKey = `game-saves/${principalHash}/${gameId}/${slot}/r${nextRevision}-${crypto.randomUUID()}`;
+  const now = Date.now();
 
   await bucket.put(objectKey, serialized, {
     sha256,

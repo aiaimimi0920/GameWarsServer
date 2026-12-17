@@ -16,6 +16,9 @@ export interface Receipt {
   response: string;
 }
 
+const MUTATION_ENCODER = new TextEncoder();
+const FILE_INSERT_CHUNK_SIZE = 7;
+
 export function validateIdempotencyKey(key: string): void {
   if (!/^[A-Za-z0-9._:-]{8,128}$/.test(key)) {
     throw new HttpError(400, "INVALID_IDEMPOTENCY_KEY");
@@ -23,7 +26,7 @@ export function validateIdempotencyKey(key: string): void {
 }
 
 export async function sha256Hex(payload: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+  const digest = await crypto.subtle.digest("SHA-256", MUTATION_ENCODER.encode(payload));
   return bytesToHex(new Uint8Array(digest));
 }
 
@@ -219,14 +222,24 @@ export async function createGameVersion(
       ),
   ];
 
-  for (const file of bundle.files) {
+  for (let offset = 0; offset < bundle.files.length; offset += FILE_INSERT_CHUNK_SIZE) {
+    const chunk = bundle.files.slice(offset, offset + FILE_INSERT_CHUNK_SIZE);
+    const valueTuples = chunk.map(() => "(?, ?, ?, ?)").join(", ");
+    const bindArgs: unknown[] = [];
+    for (const file of chunk) {
+      bindArgs.push(file.path, file.sha256, file.size, file.contentType);
+    }
+    bindArgs.push(versionId, operation);
     statements.push(
       db
         .prepare(
-          `INSERT INTO game_version_files (version_id, path, sha256, size, content_type)
-           SELECT ?, ?, ?, ?, ? WHERE ${gate}`,
+          `WITH c(path, sha256, size, content_type) AS (VALUES ${valueTuples})
+           INSERT INTO game_version_files (version_id, path, sha256, size, content_type)
+           SELECT ?, c.path, c.sha256, c.size, c.content_type
+           FROM c
+           WHERE ${gate}`,
         )
-        .bind(versionId, file.path, file.sha256, file.size, file.contentType, operation),
+        .bind(...bindArgs),
     );
   }
   for (const [ordinal, slice] of bundle.climaxSlices.entries()) {
@@ -300,39 +313,46 @@ export async function submitGameVersion(
   expectedRevision: number,
 ): Promise<Response> {
   validateIdempotencyKey(key);
-  const v = await db
-    .prepare(
-      `SELECT v.id, v.state, v.revision, v.overview_clip_json, g.revision AS current_game_revision
-       FROM game_versions v
-       JOIN games g ON g.id = v.game_id
-       WHERE v.id = ? AND v.game_id = ? AND g.owner = ? AND g.state = 'active'`,
-    )
-    .bind(versionId, gameId, principal)
-    .first<{
+  const [verBatch, filesBatch, slicesBatch] = await db.batch([
+    db
+      .prepare(
+        `SELECT v.id, v.state, v.revision, v.overview_clip_json, g.revision AS current_game_revision
+         FROM game_versions v
+         JOIN games g ON g.id = v.game_id
+         WHERE v.id = ? AND v.game_id = ? AND g.owner = ? AND g.state = 'active'`,
+      )
+      .bind(versionId, gameId, principal),
+    db
+      .prepare(
+        `SELECT f.path, f.sha256, f.size, b.sha256 AS stored_sha, b.size AS stored_size, b.duration_ms
+         FROM game_version_files f
+         LEFT JOIN game_blobs b ON b.sha256 = f.sha256
+         WHERE f.version_id = ?`,
+      )
+      .bind(versionId),
+    db
+      .prepare("SELECT clip_path, duration_ms FROM game_version_slices WHERE version_id = ?")
+      .bind(versionId),
+  ]);
+  const v = (
+    verBatch as D1Result<{
       id: string;
       state: string;
       revision: number;
       overview_clip_json: string | null;
       current_game_revision: number;
-    }>();
+    }>
+  ).results[0];
   if (!v) throw new HttpError(404, "NOT_FOUND");
 
-  const files = await db
-    .prepare(
-      `SELECT f.path, f.sha256, f.size, b.sha256 AS stored_sha, b.size AS stored_size, b.duration_ms
-       FROM game_version_files f
-       LEFT JOIN game_blobs b ON b.sha256 = f.sha256
-       WHERE f.version_id = ?`,
-    )
-    .bind(versionId)
-    .all<{
-      path: string;
-      sha256: string;
-      size: number;
-      stored_sha: string | null;
-      stored_size: number | null;
-      duration_ms: number | null;
-    }>();
+  const files = filesBatch as D1Result<{
+    path: string;
+    sha256: string;
+    size: number;
+    stored_sha: string | null;
+    stored_size: number | null;
+    duration_ms: number | null;
+  }>;
   if (!files.results.length) throw new HttpError(409, "EMPTY_VERSION_FILES");
   for (const f of files.results) {
     if (!f.stored_sha || f.stored_size !== f.size) {
@@ -340,10 +360,7 @@ export async function submitGameVersion(
     }
   }
 
-  const slices = await db
-    .prepare("SELECT clip_path, duration_ms FROM game_version_slices WHERE version_id = ?")
-    .bind(versionId)
-    .all<{ clip_path: string; duration_ms: number }>();
+  const slices = slicesBatch as D1Result<{ clip_path: string; duration_ms: number }>;
   const fileByPath = new Map(files.results.map((f) => [f.path, f]));
   const clipsToCheck = [...slices.results];
   if (v.overview_clip_json) {

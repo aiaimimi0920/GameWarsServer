@@ -1,5 +1,10 @@
 import { exactFields, HttpError, json, readJson, uuid } from "../http";
-import { cachedPublicJson } from "../traffic/cache";
+import {
+  cachedPublicJson,
+  parseEdgeTtl,
+  type TrafficCacheEnv,
+  withPublicEdgeCache,
+} from "../traffic/cache";
 import {
   creatorWorks,
   gameSocial,
@@ -46,18 +51,25 @@ function hasControlCharacters(text: string, multiline = false) {
   return false;
 }
 
-export async function publicGameSocialRoutes(request: Request, db: D1Database) {
+export async function publicGameSocialRoutes(
+  request: Request,
+  db: D1Database,
+  env?: TrafficCacheEnv,
+  ctx?: ExecutionContext,
+) {
   if (!["GET", "HEAD"].includes(request.method)) return null;
   const url = new URL(request.url);
   const social = /^\/v1\/games\/feed\/([^/]+)\/social$/.exec(url.pathname);
   if (social) {
     noQuery(url);
-    return cachedPublicJson(
+    const pubId = publicationId(social[1] ?? "");
+    const socialTtl = parseEdgeTtl(env?.PUBLIC_EDGE_CACHE_SECONDS, 60);
+    return withPublicEdgeCache(
       request,
-      json(await gameSocial(db, publicationId(social[1] ?? ""), null)),
-      5,
-      30,
-      120,
+      socialTtl,
+      async (upstream) =>
+        cachedPublicJson(upstream, json(await gameSocial(db, pubId, null)), 5, 30, 120),
+      ctx,
     );
   }
   const author = /^\/v1\/games\/creators\/([^/]+)$/.exec(url.pathname);

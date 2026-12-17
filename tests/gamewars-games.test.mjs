@@ -172,6 +172,16 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
     const gameId = created.body.id;
 
     const bundle = buildTestGameBlobs();
+    for (let extraIdx = 0; extraIdx < 18; extraIdx++) {
+      const extraBytes = Buffer.from(`/* extra-chunk-${extraIdx} */\n`);
+      const extraSha = createHash("sha256").update(extraBytes).digest("hex");
+      bundle.files.push({
+        path: `chunks/stage-${String(extraIdx).padStart(2, "0")}.js`,
+        sha256: extraSha,
+        size: extraBytes.length,
+      });
+      bundle.bySha.set(extraSha, extraBytes);
+    }
     const ver = await f.request("POST", `/v1/games/${gameId}/versions`, {
       label: "v1.0.0",
       gameRevision: created.body.revision,
