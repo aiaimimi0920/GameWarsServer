@@ -38,12 +38,21 @@ function bootFeed() {
   let capsuleExpanded = false;
   let activeIframe = null;
   const prewarm = createPrewarmScheduler(() => playing);
+  const clipDeckCache = new WeakMap();
+  const getClipDeck = (item) => {
+    let deckList = clipDeckCache.get(item);
+    if (!deckList) {
+      deckList = buildClipDeck(item);
+      clipDeckCache.set(item, deckList);
+    }
+    return deckList;
+  };
 
   const currentItem = () => items[gameIndex] || null;
   const currentClip = () => {
     const item = currentItem();
     if (!item) return null;
-    const clips = buildClipDeck(item);
+    const clips = getClipDeck(item);
     return clips[clipIndex] || clips[0] || null;
   };
 
@@ -80,6 +89,7 @@ function bootFeed() {
     loop: true,
     playsInline: true,
     autoplay: true,
+    preload: "auto",
   });
   const iframeHost = Object.assign(node("div", "", "gf-iframe-host"), { hidden: true });
   const overlay = node("div", "", "gf-feed-overlay");
@@ -222,13 +232,14 @@ function bootFeed() {
       prewarm.stop();
       video.pause?.();
       video.removeAttribute?.("src");
+      video.load?.();
       deck.hidden = true;
       emptyBox.hidden = false;
       return;
     }
     deck.hidden = false;
     emptyBox.hidden = true;
-    const clips = buildClipDeck(item);
+    const clips = getClipDeck(item);
     if (clipIndex >= clips.length) clipIndex = 0;
     const clip = clips[clipIndex];
     if (viewport.dataset) viewport.dataset.orientation = item.orientation || "landscape";
@@ -338,7 +349,7 @@ function bootFeed() {
     const item = currentItem();
     if (playing || !item) return;
     const target = clipIndex + delta;
-    if (target >= 0 && target < buildClipDeck(item).length) {
+    if (target >= 0 && target < getClipDeck(item).length) {
       clipIndex = target;
       paintCurrentCard();
     }

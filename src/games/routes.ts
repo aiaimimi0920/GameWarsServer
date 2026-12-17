@@ -113,7 +113,7 @@ export async function publicGameRoutes(
     const pubId = playMatch[1] ?? "";
     const filePath = playMatch[2] ?? "";
     if (!uuid.test(pubId)) throw new HttpError(404, "NOT_FOUND");
-    return streamPublishedGameFile(request, env.DB, env.OBJECTS, pubId, filePath);
+    return streamPublishedGameFile(request, env.DB, env.OBJECTS, pubId, filePath, ctx);
   }
 
   const previewMatch = /^\/v1\/games\/preview\/([0-9a-f]{64})\/(.+)$/.exec(url.pathname);

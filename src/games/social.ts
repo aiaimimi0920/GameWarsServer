@@ -33,19 +33,32 @@ interface SocialRow {
 }
 
 export async function gameSocial(db: D1Database, publicationId: string, principal: string | null) {
-  const row = await db
-    .prepare(
-      `SELECT g.id AS gameId, c.id AS creatorId, c.display_name AS displayName, c.bio,
-        (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'like') AS likeCount,
-        (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark') AS bookmarkCount,
-        (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = c.id) AS followerCount,
-        EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'like' AND principal = ?1) AS liked,
-        EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark' AND principal = ?1) AS bookmarked,
-        EXISTS(SELECT 1 FROM game_creator_follows WHERE creator_id = c.id AND principal = ?1) AS following
-       ${works} WHERE p.id = ?2 AND ${published}`,
-    )
-    .bind(principal, publicationId)
-    .first<SocialRow>();
+  const row =
+    principal === null
+      ? await db
+          .prepare(
+            `SELECT g.id AS gameId, c.id AS creatorId, c.display_name AS displayName, c.bio,
+              (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'like') AS likeCount,
+              (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark') AS bookmarkCount,
+              (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = c.id) AS followerCount,
+              0 AS liked, 0 AS bookmarked, 0 AS following
+             ${works} WHERE p.id = ?1 AND ${published}`,
+          )
+          .bind(publicationId)
+          .first<SocialRow>()
+      : await db
+          .prepare(
+            `SELECT g.id AS gameId, c.id AS creatorId, c.display_name AS displayName, c.bio,
+              (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'like') AS likeCount,
+              (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark') AS bookmarkCount,
+              (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = c.id) AS followerCount,
+              EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'like' AND principal = ?1) AS liked,
+              EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark' AND principal = ?1) AS bookmarked,
+              EXISTS(SELECT 1 FROM game_creator_follows WHERE creator_id = c.id AND principal = ?1) AS following
+             ${works} WHERE p.id = ?2 AND ${published}`,
+          )
+          .bind(principal, publicationId)
+          .first<SocialRow>();
   if (!row) throw new HttpError(404, "NOT_FOUND");
   return {
     gameId: row.gameId,
@@ -111,16 +124,38 @@ export async function creatorWorks(
   after: string,
   limit: number,
 ) {
-  const creator = await db
-    .prepare(
-      `SELECT id, display_name AS displayName, bio,
-         (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = game_creators.id) AS followerCount
-       FROM game_creators WHERE id = ?`,
-    )
-    .bind(creatorId)
-    .first<Creator & { followerCount: number }>();
+  const [creatorBatch, worksBatch] = await db.batch([
+    db
+      .prepare(
+        `SELECT id, display_name AS displayName, bio,
+           (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = game_creators.id) AS followerCount
+         FROM game_creators WHERE id = ?`,
+      )
+      .bind(creatorId),
+    db
+      .prepare(
+        `SELECT p.id AS publicationId, g.id AS gameId, v.title, v.summary
+         ${works} WHERE ${published} AND c.id = ? AND p.id > ?
+         ORDER BY p.id LIMIT ?`,
+      )
+      .bind(creatorId, after, limit + 1),
+  ]);
+  const creator = (creatorBatch as D1Result<Creator & { followerCount: number }>).results[0];
   if (!creator) throw new HttpError(404, "NOT_FOUND");
-  return { creator, ...(await listWorks(db, "c.id = ?", [creatorId], after, limit)) };
+  const results = (
+    worksBatch as D1Result<{
+      publicationId: string;
+      gameId: string;
+      title: string;
+      summary: string;
+    }>
+  ).results;
+  const items = results.slice(0, limit);
+  return {
+    creator,
+    items,
+    nextAfter: results.length > limit ? (items.at(-1)?.publicationId ?? null) : null,
+  };
 }
 
 export async function socialLibrary(

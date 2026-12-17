@@ -48,9 +48,20 @@ function publicKey(value: unknown, requireKid: boolean): JWK {
   return jwk as JWK;
 }
 
+let cachedFixedKey:
+  | {
+      single: string | undefined;
+      keyset: string | undefined;
+      resolver: JWTVerifyGetKey;
+    }
+  | undefined;
+
 export async function fixedVerificationKeys(config: FixedKeyConfig): Promise<JWTVerifyGetKey> {
   const single = config.AUTH_PUBLIC_JWK;
   const keyset = config.AUTH_PUBLIC_JWKS;
+  if (cachedFixedKey && cachedFixedKey.single === single && cachedFixedKey.keyset === keyset) {
+    return cachedFixedKey.resolver;
+  }
   if ((single === undefined) === (keyset === undefined)) throw new Error();
   const encoded = single ?? keyset;
   if (
@@ -71,7 +82,7 @@ export async function fixedVerificationKeys(config: FixedKeyConfig): Promise<JWT
     if (new Set(keys.map((key) => `${key.n}:${key.e}`)).size !== keys.length) throw new Error();
   }
   const imported = await Promise.all(keys.map((key) => importJWK(key, "RS256")));
-  return async (header) => {
+  const resolver: JWTVerifyGetKey = async (header) => {
     if (header.alg !== "RS256") throw new Error();
     if (single !== undefined) {
       if (header.kid !== undefined && header.kid !== keys[0]?.kid) throw new Error();
@@ -83,4 +94,6 @@ export async function fixedVerificationKeys(config: FixedKeyConfig): Promise<JWT
     if (!selected) throw new Error();
     return selected;
   };
+  cachedFixedKey = { single, keyset, resolver };
+  return resolver;
 }

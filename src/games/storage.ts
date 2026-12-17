@@ -1,10 +1,12 @@
 import { HttpError, json } from "../http";
-import { ifNoneMatch, notModified } from "../traffic/cache";
+import { defaultEdgeCache, ifNoneMatch, notModified } from "../traffic/cache";
 import { inspectMp4DurationMs, MAX_GAME_BLOB_BYTES, safeGamePath } from "./manifest";
 import { downloadRange } from "./range";
 import { sha256HexFromBytes } from "./saves";
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
+const MAX_EDGE_CACHED_BLOB_BYTES = 16 * 1024 * 1024;
+const SHARED_ENCODER = new TextEncoder();
 
 function exactInput(size: number): TransformStream<Uint8Array, Uint8Array> {
   let seen = 0;
@@ -53,17 +55,30 @@ export async function uploadGameBlob(
   if (request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/octet-stream") {
     throw new HttpError(415, "BINARY_REQUIRED");
   }
-  const declaredFile = await db
-    .prepare(
-      `SELECT f.sha256, MAX(f.size) AS size, MAX(f.content_type) AS content_type, v.state
-       FROM game_version_files f
-       JOIN game_versions v ON v.id = f.version_id
-       JOIN games g ON g.id = v.game_id
-       WHERE v.id = ? AND v.game_id = ? AND g.owner = ? AND g.state = 'active' AND f.sha256 = ?
-       GROUP BY f.sha256, v.state`,
-    )
-    .bind(versionId, gameId, principal, sha256)
-    .first<{ sha256: string; size: number; content_type: string; state: string }>();
+  const r2Key = `game-blobs/${sha256}`;
+  const [declaredFile, existingObj] = await Promise.all([
+    db
+      .prepare(
+        `SELECT f.sha256, MAX(f.size) AS size, MAX(f.content_type) AS content_type, v.state,
+                MAX(b.sha256) AS blob_sha, MAX(b.duration_ms) AS blob_duration_ms
+         FROM game_version_files f
+         JOIN game_versions v ON v.id = f.version_id
+         JOIN games g ON g.id = v.game_id
+         LEFT JOIN game_blobs b ON b.sha256 = f.sha256
+         WHERE v.id = ? AND v.game_id = ? AND g.owner = ? AND g.state = 'active' AND f.sha256 = ?
+         GROUP BY f.sha256, v.state`,
+      )
+      .bind(versionId, gameId, principal, sha256)
+      .first<{
+        sha256: string;
+        size: number;
+        content_type: string;
+        state: string;
+        blob_sha: string | null;
+        blob_duration_ms: number | null;
+      }>(),
+    bucket.head(r2Key),
+  ]);
   if (!declaredFile) throw new HttpError(404, "NOT_FOUND");
   if (declaredFile.state !== "uploading") throw new HttpError(409, "VERSION_NOT_UPLOADING");
 
@@ -77,17 +92,11 @@ export async function uploadGameBlob(
     throw new HttpError(400, "BLOB_SIZE_MISMATCH");
   }
 
-  const r2Key = `game-blobs/${sha256}`;
-  const existingBlob = await db
-    .prepare("SELECT sha256, size, duration_ms FROM game_blobs WHERE sha256 = ?")
-    .bind(sha256)
-    .first<{ sha256: string; size: number; duration_ms: number | null }>();
-  const existingObj = await bucket.head(r2Key);
-
-  let durationMs: number | null = existingBlob?.duration_ms ?? null;
+  const hasBlobRecord = declaredFile.blob_sha === sha256;
+  let durationMs: number | null = declaredFile.blob_duration_ms ?? null;
   let deduplicated = false;
 
-  if (existingBlob && existingObj && existingObj.size === declaredFile.size) {
+  if (hasBlobRecord && existingObj && existingObj.size === declaredFile.size) {
     await request.body?.cancel();
     deduplicated = true;
   } else {
@@ -134,7 +143,7 @@ export async function uploadGameBlob(
       try {
         durationMs = await inspectStoredMp4Duration(bucket, r2Key, declaredFile.size);
       } catch (error) {
-        if (!existingBlob) await bucket.delete(r2Key).catch(() => {});
+        if (!hasBlobRecord) await bucket.delete(r2Key).catch(() => {});
         throw error;
       }
     }
@@ -190,14 +199,17 @@ async function respondWithGameBlob(
   bucket: R2Bucket,
   file: { sha256: string; size: number; content_type: string },
   cacheControl: string,
+  allowEdgeBlobCache = false,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   const origin = new URL(request.url).origin;
   const etag = `"${file.sha256.slice(0, 32)}"`;
+  const contentType =
+    file.content_type.startsWith("text/") || file.content_type === "application/json"
+      ? `${file.content_type}; charset=utf-8`
+      : file.content_type;
   const baseHeaders: Record<string, string> = {
-    "Content-Type":
-      file.content_type.startsWith("text/") || file.content_type === "application/json"
-        ? `${file.content_type}; charset=utf-8`
-        : file.content_type,
+    "Content-Type": contentType,
     ETag: etag,
     "X-GameWars-Content-Sha256": file.sha256,
     "Accept-Ranges": "bytes",
@@ -216,6 +228,30 @@ async function respondWithGameBlob(
   }
   const range = downloadRange(request, file.size, file.sha256.slice(0, 32));
   const r2Key = `game-blobs/${file.sha256}`;
+  const canUseEdgeBlobCache =
+    allowEdgeBlobCache &&
+    !range &&
+    request.method === "GET" &&
+    file.size <= MAX_EDGE_CACHED_BLOB_BYTES;
+  const edgeCache = canUseEdgeBlobCache ? defaultEdgeCache() : null;
+  const blobCacheKey = edgeCache
+    ? new Request(`https://edge-blob.gamewars.internal/${file.sha256}`, { method: "GET" })
+    : null;
+
+  if (edgeCache && blobCacheKey) {
+    const hit = await edgeCache.match(blobCacheKey);
+    if (hit && hit.status === 200 && hit.body) {
+      return new Response(hit.body, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          "Content-Length": String(file.size),
+          "X-GameWars-Blob-Cache": "HIT",
+        },
+      });
+    }
+  }
+
   if (request.method === "HEAD") {
     const head = await bucket.head(r2Key);
     if (!head) throw new HttpError(404, "NOT_FOUND");
@@ -236,6 +272,32 @@ async function respondWithGameBlob(
       },
     });
   }
+  if (edgeCache && blobCacheKey) {
+    const [clientBody, cacheBody] = object.body.tee();
+    const putJob = edgeCache
+      .put(
+        blobCacheKey,
+        new Response(cacheBody, {
+          status: 200,
+          headers: {
+            "Content-Type": contentType,
+            "Content-Length": String(file.size),
+            "Cache-Control": "public, max-age=31536000, immutable",
+          },
+        }),
+      )
+      .catch(() => {});
+    if (ctx) ctx.waitUntil(putJob);
+    else await putJob;
+    return new Response(clientBody, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "Content-Length": String(file.size),
+        "X-GameWars-Blob-Cache": "MISS",
+      },
+    });
+  }
   return new Response(object.body, {
     status: 200,
     headers: { ...baseHeaders, "Content-Length": String(file.size) },
@@ -248,6 +310,7 @@ export async function streamPublishedGameFile(
   bucket: R2Bucket,
   pubId: string,
   rawPath: string,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   const cleanPath = safeGamePath(rawPath);
   const row = await db
@@ -288,6 +351,8 @@ export async function streamPublishedGameFile(
     bucket,
     { sha256: row.sha256, size: row.size, content_type: row.content_type },
     "public, no-cache",
+    true,
+    ctx,
   );
 }
 
@@ -300,7 +365,7 @@ export async function streamPreviewGameFile(
 ): Promise<Response> {
   if (!HEX64_RE.test(ticket)) throw new HttpError(404, "NOT_FOUND");
   const cleanPath = safeGamePath(rawPath);
-  const ticketHash = await sha256HexFromBytes(new TextEncoder().encode(ticket));
+  const ticketHash = await sha256HexFromBytes(SHARED_ENCODER.encode(ticket));
   const file = await db
     .prepare(
       `SELECT f.sha256, f.size, f.content_type

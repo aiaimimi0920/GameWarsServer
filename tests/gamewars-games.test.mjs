@@ -311,13 +311,24 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
     assert.equal(missingSub.status, 404);
     assert.equal(missingSub.body.error, "GAME_FILE_NOT_FOUND");
 
-    // 检验沙箱头、GameWars SHA256 头与 Range 206
+    // 检验沙箱头、GameWars SHA256 头、POP 边缘不可变块缓存（MISS -> HIT）与 Range 206
     const entryRes = await f.request("GET", `/v1/games/play/${pubId}/index.html`, undefined, {
       token: null,
     });
     assert.equal(entryRes.status, 200);
+    assert.equal(entryRes.headers.get("x-gamewars-blob-cache"), "MISS");
     assert.ok(entryRes.headers.get("x-gamewars-content-sha256"));
     assert.match(entryRes.headers.get("content-security-policy") ?? "", /^sandbox allow-scripts;/);
+
+    const entryHitRes = await f.request("GET", `/v1/games/play/${pubId}/index.html`, undefined, {
+      token: null,
+    });
+    assert.equal(entryHitRes.status, 200);
+    assert.equal(entryHitRes.headers.get("x-gamewars-blob-cache"), "HIT");
+    assert.match(
+      entryHitRes.headers.get("content-security-policy") ?? "",
+      /^sandbox allow-scripts;/,
+    );
 
     const rangeRes = await f.mf.dispatchFetch(
       `http://localhost/v1/games/play/${pubId}/clips/slice-1.mp4`,

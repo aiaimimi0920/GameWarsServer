@@ -16,6 +16,7 @@ export function parseEdgeTtl(raw: string | undefined, maxSeconds: number): numbe
 }
 
 const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const SHARED_TEXT_ENCODER = new TextEncoder();
 
 export function bytesToHex(bytes: Uint8Array): string {
   let out = "";
@@ -26,10 +27,12 @@ export function bytesToHex(bytes: Uint8Array): string {
 }
 
 export async function etagOf(payload: string | Uint8Array): Promise<string> {
-  const bytes = typeof payload === "string" ? new TextEncoder().encode(payload) : payload;
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy);
+  const bytes = typeof payload === "string" ? SHARED_TEXT_ENCODER.encode(payload) : payload;
+  const view =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? (bytes as Uint8Array<ArrayBuffer>)
+      : new Uint8Array(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", view);
   return `"${bytesToHex(new Uint8Array(digest, 0, 16))}"`;
 }
 
@@ -89,7 +92,7 @@ export async function cachedPublicJson(
   return new Response(request.method === "HEAD" ? null : text, { status: 200, headers });
 }
 
-function defaultEdgeCache(): Cache | null {
+export function defaultEdgeCache(): Cache | null {
   const storage = (globalThis as { caches?: { default?: Cache } }).caches;
   return storage?.default ?? null;
 }

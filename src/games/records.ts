@@ -251,35 +251,37 @@ export async function listOwnerGameVersions(
   gameId: string,
   principal: string,
 ): Promise<Response> {
-  let game: { id: string; revision: number } | null;
+  let game: { id: string; revision: number } | undefined;
+  let results: Array<Record<string, unknown>>;
   try {
-    game = await db
-      .prepare("SELECT id, revision FROM games WHERE id = ? AND owner = ? AND state = 'active'")
-      .bind(gameId, principal)
-      .first<{ id: string; revision: number }>();
+    const [gameBatch, verBatch] = await db.batch([
+      db
+        .prepare("SELECT id, revision FROM games WHERE id = ? AND owner = ? AND state = 'active'")
+        .bind(gameId, principal),
+      db
+        .prepare(
+          `SELECT v.id, v.label, v.game_revision, v.title, v.orientation, v.total_bytes,
+                  v.file_count, v.state, v.revision, v.review_decision, v.review_reason,
+                  v.verified_slices_json, v.created_at, v.updated_at,
+                  (SELECT COUNT(*) FROM game_version_files f
+                   LEFT JOIN game_blobs b ON b.sha256 = f.sha256
+                   WHERE f.version_id = v.id AND b.sha256 IS NULL) AS missing_blobs,
+                  p.id AS publication_id, p.state AS publication_state, p.revision AS publication_revision
+           FROM game_versions v
+           LEFT JOIN game_publications p ON p.game_id = v.game_id AND p.version_id = v.id
+           WHERE v.game_id = ?
+           ORDER BY v.created_at DESC, v.id ASC
+           LIMIT 50`,
+        )
+        .bind(gameId),
+    ]);
+    game = (gameBatch as D1Result<{ id: string; revision: number }>).results[0];
+    results = (verBatch as D1Result<Record<string, unknown>>).results;
   } catch (error) {
     if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
     throw error;
   }
   if (!game) throw new HttpError(404, "NOT_FOUND");
-
-  const { results } = await db
-    .prepare(
-      `SELECT v.id, v.label, v.game_revision, v.title, v.orientation, v.total_bytes,
-              v.file_count, v.state, v.revision, v.review_decision, v.review_reason,
-              v.verified_slices_json, v.created_at, v.updated_at,
-              (SELECT COUNT(*) FROM game_version_files f
-               LEFT JOIN game_blobs b ON b.sha256 = f.sha256
-               WHERE f.version_id = v.id AND b.sha256 IS NULL) AS missing_blobs,
-              p.id AS publication_id, p.state AS publication_state, p.revision AS publication_revision
-       FROM game_versions v
-       LEFT JOIN game_publications p ON p.game_id = v.game_id AND p.version_id = v.id
-       WHERE v.game_id = ?
-       ORDER BY v.created_at DESC, v.id ASC
-       LIMIT 50`,
-    )
-    .bind(gameId)
-    .all<Record<string, unknown>>();
 
   return json({
     items: results.map((v) => ({
@@ -362,20 +364,45 @@ export async function getGameVersionDetail(
   principal: string,
 ): Promise<Response> {
   const isReviewer = mayReadReview(config, principal);
-  let row: Record<string, unknown> | null;
+  let row: Record<string, unknown> | undefined;
+  let missingRows: Array<{
+    sha256: string;
+    size: number;
+    content_type: string;
+    sample_path: string;
+  }>;
   try {
-    row = await db
-      .prepare(
-        `SELECT v.*, g.owner, g.slug, g.revision AS current_game_revision, g.state AS game_state,
-                ${FEED_SLICES_SQL} AS slices_json,
-                p.id AS publication_id, p.state AS publication_state, p.revision AS publication_revision
-         FROM game_versions v
-         JOIN games g ON g.id = v.game_id
-         LEFT JOIN game_publications p ON p.game_id = g.id AND p.version_id = v.id
-         WHERE v.id = ? AND g.state = 'active'`,
-      )
-      .bind(versionId)
-      .first<Record<string, unknown>>();
+    const [detailBatch, missingBatch] = await db.batch([
+      db
+        .prepare(
+          `SELECT v.*, g.owner, g.slug, g.revision AS current_game_revision, g.state AS game_state,
+                  ${FEED_SLICES_SQL} AS slices_json,
+                  p.id AS publication_id, p.state AS publication_state, p.revision AS publication_revision
+           FROM game_versions v
+           JOIN games g ON g.id = v.game_id
+           LEFT JOIN game_publications p ON p.game_id = g.id AND p.version_id = v.id
+           WHERE v.id = ? AND g.state = 'active'`,
+        )
+        .bind(versionId),
+      db
+        .prepare(
+          `SELECT f.sha256, MAX(f.size) AS size, MAX(f.content_type) AS content_type, MIN(f.path) AS sample_path
+           FROM game_version_files f
+           LEFT JOIN game_blobs b ON b.sha256 = f.sha256
+           WHERE f.version_id = ? AND b.sha256 IS NULL
+           GROUP BY f.sha256`,
+        )
+        .bind(versionId),
+    ]);
+    row = (detailBatch as D1Result<Record<string, unknown>>).results[0];
+    missingRows = (
+      missingBatch as D1Result<{
+        sha256: string;
+        size: number;
+        content_type: string;
+        sample_path: string;
+      }>
+    ).results;
   } catch (error) {
     if (isMissingGamesTable(error)) throw new HttpError(404, "NOT_FOUND");
     throw error;
@@ -383,16 +410,7 @@ export async function getGameVersionDetail(
   if (!row || (row.owner !== principal && !isReviewer)) {
     throw new HttpError(404, "NOT_FOUND");
   }
-  const missing = await db
-    .prepare(
-      `SELECT f.sha256, MAX(f.size) AS size, MAX(f.content_type) AS content_type, MIN(f.path) AS sample_path
-       FROM game_version_files f
-       LEFT JOIN game_blobs b ON b.sha256 = f.sha256
-       WHERE f.version_id = ? AND b.sha256 IS NULL
-       GROUP BY f.sha256`,
-    )
-    .bind(versionId)
-    .all<{ sha256: string; size: number; content_type: string; sample_path: string }>();
+  const missing = { results: missingRows };
 
   return json({
     id: row.id,
