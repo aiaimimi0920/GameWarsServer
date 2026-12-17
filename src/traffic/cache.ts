@@ -207,10 +207,9 @@ export async function maybePurgePublicEdgeCache(
   const { origin, pathname } = url;
   const targets: string[] = [];
 
-  if (
-    /^\/v1\/game-versions\/[0-9a-f-]{36}\/publish$/.test(pathname) ||
-    /^\/v1\/game-publications\/[0-9a-f-]{36}\/unlist$/.test(pathname)
-  ) {
+  const publishMatch = /^\/v1\/game-versions\/[0-9a-f-]{36}\/publish$/.test(pathname);
+  const gamePubMatch = /^\/v1\/game-publications\/([0-9a-f-]{36})\/unlist$/.exec(pathname);
+  if (publishMatch || gamePubMatch) {
     targets.push(
       "/v1/games/feed?limit=1",
       "/v1/games/feed?limit=10",
@@ -218,9 +217,16 @@ export async function maybePurgePublicEdgeCache(
       "/v1/games/feed?limit=10&orientation=landscape",
       "/v1/games/feed?limit=10&orientation=portrait",
     );
-    const gamePubMatch = /^\/v1\/game-publications\/([0-9a-f-]{36})\/unlist$/.exec(pathname);
     if (gamePubMatch) {
       targets.push(`/v1/games/feed/${gamePubMatch[1]}`, `/v1/games/feed/${gamePubMatch[1]}/social`);
+    } else if (publishMatch) {
+      const published = (await response
+        .clone()
+        .json()
+        .catch(() => null)) as { id?: unknown } | null;
+      if (typeof published?.id === "string" && /^[0-9a-f-]{36}$/.test(published.id)) {
+        targets.push(`/v1/games/feed/${published.id}`, `/v1/games/feed/${published.id}/social`);
+      }
     }
   }
   const socialMutMatch =

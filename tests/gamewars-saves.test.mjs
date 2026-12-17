@@ -73,6 +73,35 @@ test("跨五端 CAS 云存档读写、冲突拦截与并发写保护唯一赢家
     assert.deepEqual(read.body.data, values[winner]);
     assert.equal((await f.bucket.list({ prefix: "game-saves/" })).objects.length, 1);
 
+    // 移动端弱网携带 Idempotency-Key 重试已成功落库的相同存档载荷时，零额外 R2 写入幂等返回 200；不同载荷仍严格 409
+    const idemRetrySame = await f.request(
+      "PUT",
+      savePath,
+      {
+        expectedRevision: 0,
+        clientPlatform: "android",
+        data: values[winner],
+      },
+      { headers: { "idempotency-key": "save-0-network-retry" } },
+    );
+    assert.equal(idemRetrySame.status, 200);
+    assert.equal(idemRetrySame.body.revision, 1);
+    assert.equal(idemRetrySame.body.sha256, ack.sha256);
+    assert.equal((await f.bucket.list({ prefix: "game-saves/" })).objects.length, 1);
+
+    const idemRetryDifferent = await f.request(
+      "PUT",
+      savePath,
+      {
+        expectedRevision: 0,
+        clientPlatform: "android",
+        data: { score: 999 },
+      },
+      { headers: { "idempotency-key": "save-0-different-payload" } },
+    );
+    assert.equal(idemRetryDifferent.status, 409);
+    assert.equal(idemRetryDifferent.body.error, "SAVE_REVISION_CONFLICT");
+
     // 后续以旧 revision 写入返回 409 SAVE_REVISION_CONFLICT
     const stale = await f.request("PUT", savePath, {
       expectedRevision: 0,

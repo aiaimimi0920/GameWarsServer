@@ -158,8 +158,8 @@ test("pack:game 校验 gamewars.game.json 与 10–15s MP4 二进制容器", asy
   assert.ok(packed.sliceSummaries[0].preloadBytes <= 26_214_400);
 });
 
-test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 CSP、Range 206 与即时下架", async () => {
-  const f = await fixture();
+test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 CSP、Range 206、版本覆盖边缘缓存失效与即时下架", async () => {
+  const f = await fixture({ textEnv: { PUBLIC_EDGE_CACHE_SECONDS: "60" } });
   try {
     const created = await f.request("POST", "/v1/games", {
       slug: "sky-blade-test",
@@ -237,6 +237,15 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
       previewHtml.headers.get("content-security-policy") ?? "",
       /^sandbox allow-scripts;/,
     );
+    const previewMp4 = await f.request(
+      "GET",
+      `${ticketRes.body.basePath}/clips/slice-1.mp4`,
+      undefined,
+      { token: null },
+    );
+    assert.equal(previewMp4.status, 200);
+    assert.equal(previewMp4.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(previewMp4.headers.get("x-robots-tag"), "noindex, nofollow");
 
     // 漏验爽点拒绝批准
     const partialReview = await f.request(
@@ -357,6 +366,62 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
     });
     assert.equal(revokedPlay.status, 410);
     assert.equal(revokedPlay.body.error, "PUBLICATION_UNLISTED");
+    // 验证开启 PUBLIC_EDGE_CACHE_SECONDS 时，同款游戏覆盖上架 v2.0.0 会同步失效 /v1/games/feed/:pubId 边缘缓存
+    const ownerGames = await f.request("GET", "/v1/me/games");
+    assert.equal(ownerGames.status, 200);
+    const v2Created = await f.request("POST", `/v1/games/${gameId}/versions`, {
+      label: "v2.0.0",
+      gameRevision: ownerGames.body.items[0].revision,
+      manifest: bundle.manifest,
+      files: bundle.files,
+    });
+    assert.equal(v2Created.status, 201);
+    assert.equal(v2Created.body.missingBlobs.length, 0);
+    const v2Submitted = await f.request(
+      "POST",
+      `/v1/games/${gameId}/versions/${v2Created.body.id}/submit`,
+      { revision: 1 },
+    );
+    assert.equal(v2Submitted.status, 200);
+    const v2Approved = await f.request(
+      "POST",
+      `/v1/game-versions/${v2Created.body.id}/review`,
+      {
+        revision: v2Submitted.body.revision,
+        decision: "approved",
+        reason: "v2 爽点一致",
+        verifiedSliceIds: ["boss-thunder", "siege-drones"],
+      },
+      { principal: "user:reviewer-1" },
+    );
+    assert.equal(v2Approved.status, 200);
+    const v2Published = await f.request("POST", `/v1/game-versions/${v2Created.body.id}/publish`, {
+      revision: v2Approved.body.revision,
+    });
+    assert.equal(v2Published.status, 200);
+    assert.equal(v2Published.body.id, pubId);
+
+    const freshAfterV2 = await f.request("GET", `/v1/games/feed/${pubId}`, undefined, {
+      token: null,
+    });
+    assert.equal(freshAfterV2.status, 200);
+    assert.equal(freshAfterV2.headers.get("x-traffic-cache"), "MISS");
+    assert.equal(freshAfterV2.body.label, "v2.0.0");
+    const hitAfterV2 = await f.request("GET", `/v1/games/feed/${pubId}`, undefined, {
+      token: null,
+    });
+    assert.equal(hitAfterV2.status, 200);
+    assert.equal(hitAfterV2.headers.get("x-traffic-cache"), "HIT");
+
+    // 再次下架后边缘缓存与回源同步失效
+    const unlistedV2 = await f.request("POST", `/v1/game-publications/${pubId}/unlist`, {
+      revision: v2Published.body.revision,
+    });
+    assert.equal(unlistedV2.status, 200);
+    assert.equal(
+      (await f.request("GET", `/v1/games/feed/${pubId}`, undefined, { token: null })).status,
+      404,
+    );
     assert.equal(
       (await f.request("GET", "/v1/games/feed?limit=10", undefined, { token: null })).body.items
         .length,

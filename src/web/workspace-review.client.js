@@ -59,7 +59,7 @@ export function createReviewerPanel({ setBanner, onReviewed }) {
   );
   auditPanel.append(auditHead, queueBox, verifierBox);
 
-  attachGameWarsHostBridge({
+  const reviewBridge = attachGameWarsHostBridge({
     getSession() {
       if (!auditIframe || !auditVersion || !activeAuditSlice || !auditTicket) return null;
       return {
@@ -173,6 +173,10 @@ export function createReviewerPanel({ setBanner, onReviewed }) {
         },
       });
       verifierBox.hidden = true;
+      reviewBridge.resetSession();
+      auditIframe = null;
+      activeAuditSlice = null;
+      auditTicket = null;
       liveHost.replaceChildren();
       auditVersion = null;
       setBanner(`审核决定（${decision}）已提交。`, "success");

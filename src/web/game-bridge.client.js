@@ -100,6 +100,7 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
   let boundIframe = null;
   let boundSessionId = "";
   let boundPort = null;
+  let boundBootstrapped = false;
 
   function closeBoundPort() {
     if (boundPort) {
@@ -117,6 +118,7 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
       closeBoundPort();
       boundIframe = active.iframe;
       boundSessionId = active.sessionId || makeSessionId();
+      boundBootstrapped = false;
     }
     return boundSessionId;
   }
@@ -137,30 +139,25 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
     const reply = (payload) => sendToGame(active, sessionId, payload);
 
     if (data.type === "gamewars:sdk-hello") {
-      let preset = null;
-      if (mode === "slice" && presetUrl) {
-        try {
-          const res = await fetch(presetUrl, { credentials: "omit" });
-          if (res.ok) preset = await res.json();
-        } catch {
-          preset = null;
-        }
-      }
-      let initialSave = null;
-      if (allowCloudSave && gameId) {
-        if (connected()) {
-          try {
-            const saved = await api(`/v1/me/games/${gameId}/saves/progress`);
-            saveRevisions.set(`${gameId}:progress`, saved.revision || 0);
-            initialSave = saved.data;
-          } catch {
-            initialSave = null;
-          }
-        } else {
-          initialSave = guestSaves.get(`${gameId}:progress`)?.data ?? null;
-        }
-      }
-      if (getSession()?.iframe !== active.iframe) return;
+      const presetTask =
+        mode === "slice" && presetUrl
+          ? fetch(presetUrl, { credentials: "omit" })
+              .then((res) => (res.ok ? res.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+      const saveTask =
+        allowCloudSave && gameId
+          ? connected()
+            ? api(`/v1/me/games/${gameId}/saves/progress`)
+                .then((saved) => {
+                  saveRevisions.set(`${gameId}:progress`, saved.revision || 0);
+                  return saved.data;
+                })
+                .catch(() => null)
+            : Promise.resolve(guestSaves.get(`${gameId}:progress`)?.data ?? null)
+          : Promise.resolve(null);
+      const [preset, initialSave] = await Promise.all([presetTask, saveTask]);
+      if (getSession()?.iframe !== active.iframe || boundSessionId !== sessionId) return;
       reply({
         type: "gamewars:init",
         context: {
@@ -178,7 +175,9 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
       return;
     }
 
-    if (data.sessionId && data.sessionId !== sessionId) return;
+    if (!boundBootstrapped || typeof data.sessionId !== "string" || data.sessionId !== sessionId) {
+      return;
+    }
 
     if (data.type === "gamewars:ready") {
       onReady?.(active);
@@ -334,23 +333,32 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
     const data = event.data;
     if (!data || typeof data !== "object" || data.protocol !== GAMEWARS_BRIDGE_PROTOCOL) return;
     const sessionId = ensureBoundIframe(active);
-    const incomingPort = event.ports?.[0];
-    if (data.type === "gamewars:sdk-hello" && incomingPort) {
-      closeBoundPort();
-      boundPort = incomingPort;
-      boundPort.onmessage = (portEvt) => {
-        const cur = getSession();
-        if (!cur || cur.iframe !== boundIframe) return;
-        void dispatchBridgeMessage(cur, boundSessionId, portEvt.data);
-      };
-      boundPort.start?.();
+    if (data.type === "gamewars:sdk-hello") {
+      if (boundBootstrapped) return;
+      boundBootstrapped = true;
+      const incomingPort = event.ports?.[0];
+      if (incomingPort) {
+        closeBoundPort();
+        boundPort = incomingPort;
+        boundPort.onmessage = (portEvt) => {
+          const cur = getSession();
+          if (!cur || cur.iframe !== boundIframe) return;
+          void dispatchBridgeMessage(cur, boundSessionId, portEvt.data);
+        };
+        boundPort.start?.();
+      }
+      await dispatchBridgeMessage(active, sessionId, data);
+      return;
     }
+    if (boundPort) return;
     await dispatchBridgeMessage(active, sessionId, data);
   });
 
   document.addEventListener?.("visibilitychange", () => {
     const active = getSession();
-    if (!active?.iframe || active.iframe !== boundIframe || !boundSessionId) return;
+    if (!active?.iframe || active.iframe !== boundIframe || !boundSessionId || !boundBootstrapped) {
+      return;
+    }
     sendToGame(active, boundSessionId, {
       type: "gamewars:lifecycle",
       state: document.hidden ? "pause" : "resume",
@@ -362,6 +370,7 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
       closeBoundPort();
       boundIframe = null;
       boundSessionId = "";
+      boundBootstrapped = false;
     },
     clearSaves() {
       saveRevisions.clear();

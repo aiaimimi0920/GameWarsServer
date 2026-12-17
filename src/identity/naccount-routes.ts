@@ -182,15 +182,23 @@ async function logout(request: Request, env: NAccountEnv) {
   const config = naccountConfig(env);
   const session = await sessionRecord(request, env);
   await csrfCheck(request, env, session);
-  const browserHash = await hash(cookie(request, flowCookie));
+  const currentSession = cookie(request, sessionCookie);
+  const sessionDerivedHash = currentSession
+    ? await hash(await hash(`login-browser:${currentSession}`))
+    : session.browser_hash;
+  const rawFlow = cookie(request, flowCookie);
+  const flowHash = rawFlow ? await hash(rawFlow) : sessionDerivedHash;
   const logoutBrowser = randomSecret();
   const state = randomSecret();
   const [, , pending] = await env.DB.batch([
-    env.DB.prepare("DELETE FROM auth_transactions WHERE browser_hash = ?").bind(browserHash),
-    env.DB.prepare("DELETE FROM auth_sessions WHERE session_hash = ? OR browser_hash = ?").bind(
-      session.session_hash,
-      browserHash,
+    env.DB.prepare("DELETE FROM auth_transactions WHERE browser_hash IN (?, ?, ?)").bind(
+      session.browser_hash,
+      sessionDerivedHash,
+      flowHash,
     ),
+    env.DB.prepare(
+      "DELETE FROM auth_sessions WHERE session_hash = ? OR browser_hash IN (?, ?, ?)",
+    ).bind(session.session_hash, session.browser_hash, sessionDerivedHash, flowHash),
     env.DB.prepare(`INSERT INTO auth_transactions(state_hash,browser_hash,verifier,expires_at)
     SELECT ?,?,?,? WHERE (SELECT count(*) FROM auth_transactions) < 1000`).bind(
       await hash(state),

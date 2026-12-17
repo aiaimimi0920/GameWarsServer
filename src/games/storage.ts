@@ -201,6 +201,7 @@ async function respondWithGameBlob(
   cacheControl: string,
   allowEdgeBlobCache = false,
   ctx?: ExecutionContext,
+  isPrivatePreview = false,
 ): Promise<Response> {
   const origin = new URL(request.url).origin;
   const etag = `"${file.sha256.slice(0, 32)}"`;
@@ -218,6 +219,10 @@ async function respondWithGameBlob(
     "Access-Control-Allow-Origin": "*",
     "Cross-Origin-Resource-Policy": "cross-origin",
   };
+  if (isPrivatePreview) {
+    baseHeaders["Referrer-Policy"] = "no-referrer";
+    baseHeaders["X-Robots-Tag"] = "noindex, nofollow";
+  }
   if (file.content_type === "text/html" || file.content_type === "image/svg+xml") {
     baseHeaders["Content-Security-Policy"] = gameSandboxCsp(origin);
     baseHeaders["Referrer-Policy"] = "no-referrer";
@@ -378,5 +383,5 @@ export async function streamPreviewGameFile(
     .bind(cleanPath, ticketHash, Date.now())
     .first<{ sha256: string; size: number; content_type: string }>();
   if (!file) throw new HttpError(404, "NOT_FOUND");
-  return respondWithGameBlob(request, bucket, file, "private, no-store");
+  return respondWithGameBlob(request, bucket, file, "private, no-store", false, undefined, true);
 }

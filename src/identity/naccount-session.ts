@@ -14,6 +14,7 @@ export interface Session {
   principal: string;
   access_token: string;
   csrf_hash: string;
+  browser_hash: string;
   expires_at: number;
 }
 

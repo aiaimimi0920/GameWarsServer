@@ -174,6 +174,40 @@ test("Web 宿主 gamewars-bridge-v1 MessageChannel 专属端口握手、sessionI
     assert.equal(saveAck.ok, true);
     assert.equal(saveAck.revision, 1);
 
+    // 漏洞回归：省略 sessionId、二次重放 sdk-hello 劫持端口或绕过 MessagePort 走 window.postMessage 必须一律拦截
+    const rogueChannel = new MessageChannel();
+    let rogueReceived = false;
+    rogueChannel.port1.onmessage = () => {
+      rogueReceived = true;
+    };
+    rogueChannel.port1.start();
+    await listeners.get("message")({
+      source: fakeIframe.contentWindow,
+      data: { protocol: GAMEWARS_BRIDGE_PROTOCOL, type: "gamewars:sdk-hello" },
+      ports: [rogueChannel.port2],
+    });
+    channel.port1.postMessage({
+      protocol: GAMEWARS_BRIDGE_PROTOCOL,
+      type: "gamewars:save",
+      reqId: "r-missing-sid",
+      slot: "slotEvil",
+      data: { hacked: true },
+    });
+    await listeners.get("message")({
+      source: fakeIframe.contentWindow,
+      data: {
+        protocol: GAMEWARS_BRIDGE_PROTOCOL,
+        sessionId: initMsg.sessionId,
+        type: "gamewars:save",
+        reqId: "r-window-bypass",
+        slot: "slotWindowBypass",
+        data: { hacked: true },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rogueReceived, false);
+    rogueChannel.port1.close();
+
     const listWait = waitType("gamewars:list-saves:ack");
     channel.port1.postMessage({
       protocol: GAMEWARS_BRIDGE_PROTOCOL,
@@ -324,6 +358,42 @@ test("NAccount 网页 PKCE 会话（CSRF 绑定）与 GameWarsClient 原生 Bear
       env,
     );
     assert.equal(withCsrf.status, 200);
+
+    // 验证同一已登录浏览器发起二次 login 产生挂起事务后，即使调用 POST /auth/logout 时未携带 flowCookie，
+    // 也能通过 session.browser_hash 彻底清理同浏览器会话与挂起登录事务
+    const secondLoginRes = await worker.fetch(
+      new Request(`${origin}/auth/login`, {
+        method: "POST",
+        headers: { Origin: origin, Cookie: sessionCookie },
+      }),
+      env,
+    );
+    assert.equal(secondLoginRes.status, 303);
+    const logoutRes = await worker.fetch(
+      new Request(`${origin}/auth/logout`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          Cookie: sessionCookie,
+          "X-GameWars-CSRF": sess.csrf,
+        },
+      }),
+      env,
+    );
+    assert.equal(logoutRes.status, 200);
+    const logoutBody = await logoutRes.json();
+    assert.match(logoutBody.logoutUrl ?? "", /\/oauth2\/v1\/logout\?/);
+    const afterLogoutSess = await (
+      await worker.fetch(
+        new Request(`${origin}/auth/session`, { headers: { Cookie: sessionCookie } }),
+        env,
+      )
+    ).json();
+    assert.equal(afterLogoutSess.principal, null);
+    const remainingLoginTx = await f.db
+      .prepare("SELECT count(*) AS n FROM auth_transactions WHERE verifier NOT LIKE '%\"logout\"]'")
+      .first();
+    assert.equal(remainingLoginTx.n, 0);
 
     const now = Math.floor(Date.now() / 1000);
     const nativeToken = await new SignJWT({

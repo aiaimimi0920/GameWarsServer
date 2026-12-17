@@ -140,19 +140,35 @@ export async function putGameSave(
   slot: string,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
+  const rawIdem = request.headers.get("Idempotency-Key");
+  if (
+    rawIdem !== null &&
+    (rawIdem.length < 1 || rawIdem.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(rawIdem))
+  ) {
+    throw new HttpError(400, "INVALID_IDEMPOTENCY_KEY");
+  }
+
+  interface PrevSaveRow {
+    revision: number;
+    size: number;
+    sha256: string;
+    object_key: string;
+    client_platform: string;
+    updated_at: number;
+  }
   let game: { id: string } | undefined;
-  let prev: { revision: number; object_key: string } | undefined;
+  let prev: PrevSaveRow | undefined;
   try {
     const [gameBatch, prevBatch] = await db.batch([
       db.prepare("SELECT id FROM games WHERE id = ? AND state = 'active'").bind(gameId),
       db
         .prepare(
-          "SELECT revision, object_key FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?",
+          "SELECT revision, size, sha256, object_key, client_platform, updated_at FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?",
         )
         .bind(principal, gameId, slot),
     ]);
     game = (gameBatch as D1Result<{ id: string }>).results[0];
-    prev = (prevBatch as D1Result<{ revision: number; object_key: string }>).results[0];
+    prev = (prevBatch as D1Result<PrevSaveRow>).results[0];
   } catch (error) {
     if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
     throw error;
@@ -177,6 +193,19 @@ export async function putGameSave(
     throw new HttpError(413, "SAVE_PAYLOAD_TOO_LARGE");
   }
   if ((prev?.revision ?? 0) !== body.expectedRevision) {
+    if (rawIdem && prev && prev.revision === body.expectedRevision + 1) {
+      const retrySha = await sha256HexFromBytes(serialized);
+      if (retrySha === prev.sha256) {
+        return json({
+          slot,
+          revision: prev.revision,
+          size: prev.size,
+          sha256: prev.sha256,
+          clientPlatform: prev.client_platform,
+          updatedAt: prev.updated_at,
+        });
+      }
+    }
     return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: prev?.revision ?? 0 }, 409);
   }
   const [sha256, principalFullHash] = await Promise.all([
