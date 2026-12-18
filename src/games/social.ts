@@ -32,33 +32,25 @@ interface SocialRow {
   following: number;
 }
 
-export async function gameSocial(db: D1Database, publicationId: string, principal: string | null) {
-  const row =
+function socialQuery(db: D1Database, publicationId: string, principal: string | null) {
+  const flags =
     principal === null
-      ? await db
-          .prepare(
-            `SELECT g.id AS gameId, c.id AS creatorId, c.display_name AS displayName, c.bio,
-              (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'like') AS likeCount,
-              (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark') AS bookmarkCount,
-              (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = c.id) AS followerCount,
-              0 AS liked, 0 AS bookmarked, 0 AS following
-             ${works} WHERE p.id = ?1 AND ${published}`,
-          )
-          .bind(publicationId)
-          .first<SocialRow>()
-      : await db
-          .prepare(
-            `SELECT g.id AS gameId, c.id AS creatorId, c.display_name AS displayName, c.bio,
-              (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'like') AS likeCount,
-              (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark') AS bookmarkCount,
-              (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = c.id) AS followerCount,
-              EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'like' AND principal = ?1) AS liked,
-              EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark' AND principal = ?1) AS bookmarked,
-              EXISTS(SELECT 1 FROM game_creator_follows WHERE creator_id = c.id AND principal = ?1) AS following
-             ${works} WHERE p.id = ?2 AND ${published}`,
-          )
-          .bind(principal, publicationId)
-          .first<SocialRow>();
+      ? "0 AS liked, 0 AS bookmarked, 0 AS following"
+      : `EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'like' AND principal = ?2) AS liked,
+       EXISTS(SELECT 1 FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark' AND principal = ?2) AS bookmarked,
+       EXISTS(SELECT 1 FROM game_creator_follows WHERE creator_id = c.id AND principal = ?2) AS following,
+       c.owner = ?2 AS self`;
+  const query = db.prepare(
+    `SELECT g.id AS gameId, c.id AS creatorId, c.display_name AS displayName, c.bio,
+       (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'like') AS likeCount,
+       (SELECT COUNT(*) FROM game_reactions WHERE game_id = g.id AND kind = 'bookmark') AS bookmarkCount,
+       (SELECT COUNT(*) FROM game_creator_follows WHERE creator_id = c.id) AS followerCount,
+       ${flags} ${works} WHERE p.id = ?1 AND ${published}`,
+  );
+  return principal === null ? query.bind(publicationId) : query.bind(publicationId, principal);
+}
+
+function socialState(row: SocialRow | null | undefined, personal: boolean) {
   if (!row) throw new HttpError(404, "NOT_FOUND");
   return {
     gameId: row.gameId,
@@ -66,10 +58,15 @@ export async function gameSocial(db: D1Database, publicationId: string, principa
     likeCount: row.likeCount,
     bookmarkCount: row.bookmarkCount,
     followerCount: row.followerCount,
-    ...(principal !== null
+    ...(personal
       ? { liked: !!row.liked, bookmarked: !!row.bookmarked, following: !!row.following }
       : {}),
   };
+}
+
+export async function gameSocial(db: D1Database, publicationId: string, principal: string | null) {
+  const row = await socialQuery(db, publicationId, principal).first<SocialRow>();
+  return socialState(row, principal !== null);
 }
 
 export async function setGameSocial(
@@ -79,43 +76,31 @@ export async function setGameSocial(
   kind: GameSocialKind,
   enabled: boolean,
 ) {
+  let mutation: D1PreparedStatement;
   if (kind === "follow") {
-    if (enabled) {
-      await db
-        .prepare(
-          `INSERT INTO game_creator_follows (principal, creator_id)
-           SELECT ?1, c.id ${works} WHERE p.id = ?2 AND ${published} AND c.owner <> ?1
-           ON CONFLICT DO NOTHING`,
-        )
-        .bind(principal, publicationId)
-        .run();
-    } else {
-      await db
-        .prepare(
-          `DELETE FROM game_creator_follows WHERE principal = ?1 AND creator_id =
-           (SELECT c.id ${works} WHERE p.id = ?2 AND ${published})`,
-        )
-        .bind(principal, publicationId)
-        .run();
-    }
-    const state = await gameSocial(db, publicationId, principal);
-    if (enabled && !state.following) {
-      const owner = await db
-        .prepare("SELECT 1 FROM game_creators WHERE id = ? AND owner = ?")
-        .bind(state.creator.id, principal)
-        .first();
-      if (owner) throw new HttpError(409, "CANNOT_FOLLOW_SELF");
-    }
-    return state;
+    const sql = enabled
+      ? `INSERT INTO game_creator_follows (principal, creator_id)
+         SELECT ?1, c.id ${works} WHERE p.id = ?2 AND ${published} AND c.owner <> ?1
+         ON CONFLICT DO NOTHING`
+      : `DELETE FROM game_creator_follows WHERE principal = ?1 AND creator_id =
+         (SELECT c.id ${works} WHERE p.id = ?2 AND ${published})`;
+    mutation = db.prepare(sql).bind(principal, publicationId);
+  } else {
+    const sql = enabled
+      ? `INSERT INTO game_reactions (principal, kind, game_id)
+         SELECT ?1, ?2, g.id ${works} WHERE p.id = ?3 AND ${published}
+         ON CONFLICT DO NOTHING`
+      : `DELETE FROM game_reactions WHERE principal = ?1 AND kind = ?2 AND game_id =
+         (SELECT g.id ${works} WHERE p.id = ?3 AND ${published})`;
+    mutation = db.prepare(sql).bind(principal, kind, publicationId);
   }
-  const sql = enabled
-    ? `INSERT INTO game_reactions (principal, kind, game_id)
-       SELECT ?1, ?2, g.id ${works} WHERE p.id = ?3 AND ${published}
-       ON CONFLICT DO NOTHING`
-    : `DELETE FROM game_reactions WHERE principal = ?1 AND kind = ?2 AND game_id =
-       (SELECT g.id ${works} WHERE p.id = ?3 AND ${published})`;
-  await db.prepare(sql).bind(principal, kind, publicationId).run();
-  return gameSocial(db, publicationId, principal);
+  const [, snapshot] = await db.batch<SocialRow & { self: number }>([
+    mutation,
+    socialQuery(db, publicationId, principal),
+  ]);
+  const row = snapshot?.results[0];
+  if (kind === "follow" && enabled && row?.self) throw new HttpError(409, "CANNOT_FOLLOW_SELF");
+  return socialState(row, true);
 }
 
 export async function creatorWorks(

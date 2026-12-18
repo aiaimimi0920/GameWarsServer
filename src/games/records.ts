@@ -103,7 +103,7 @@ const FEED_SLICES_SQL = `COALESCE((
   ) s
 ), '[]')`;
 
-export async function listGameFeed(db: D1Database, url: URL): Promise<Response> {
+export async function listGameFeed(db: D1Database, url: URL) {
   const allowed = new Set(["limit", "after", "orientation", "q"]);
   for (const key of url.searchParams.keys()) {
     if (!allowed.has(key) || url.searchParams.getAll(key).length !== 1) {
@@ -165,17 +165,17 @@ export async function listGameFeed(db: D1Database, url: URL): Promise<Response> 
       .all<FeedRow>();
     const hasNext = results.length > limit;
     const slice = hasNext ? results.slice(0, limit) : results;
-    return json({
+    return {
       items: slice.map(mapFeedRow),
       nextAfter: hasNext ? (slice.at(-1)?.publication_id ?? null) : null,
-    });
+    };
   } catch (error) {
-    if (isMissingGamesTable(error)) return json({ items: [], nextAfter: null });
+    if (isMissingGamesTable(error)) return { items: [], nextAfter: null };
     throw error;
   }
 }
 
-export async function getPublicGameFeedItem(db: D1Database, pubId: string): Promise<Response> {
+export async function getPublicGameFeedItem(db: D1Database, pubId: string) {
   try {
     const row = await db
       .prepare(
@@ -193,7 +193,7 @@ export async function getPublicGameFeedItem(db: D1Database, pubId: string): Prom
       .bind(pubId)
       .first<FeedRow>();
     if (!row) throw new HttpError(404, "NOT_FOUND");
-    return json(mapFeedRow(row));
+    return mapFeedRow(row);
   } catch (error) {
     if (isMissingGamesTable(error)) throw new HttpError(404, "NOT_FOUND");
     throw error;

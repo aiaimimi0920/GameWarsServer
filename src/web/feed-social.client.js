@@ -264,7 +264,9 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
   card.append(node("span", "创作者与互动", "kicker"), creatorLine, creatorBio, actionRow);
 
   let activePublicationId = "";
-  let loadedSocialKey = "";
+  let socialKey = "";
+  let generation = 0;
+  let updating = false;
   let activeCreatorId = "";
   let state = {
     likeCount: 0,
@@ -281,6 +283,8 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
     ?.addEventListener("click", () => closeCreatorDialog(dialog));
 
   function paint() {
+    for (const button of [likeBtn, bookmarkBtn, followBtn])
+      button.disabled = !activeCreatorId || updating;
     likeBtn.textContent = `♥ 喜欢 ${state.likeCount}`;
     likeBtn.setAttribute("aria-pressed", String(!!state.liked));
     bookmarkBtn.textContent = `★ 收藏 ${state.bookmarkCount}`;
@@ -293,20 +297,27 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
   }
 
   async function toggle(kind, currentFlag) {
-    if (!activePublicationId) return;
+    if (!activePublicationId || !activeCreatorId || updating) return;
     if (!connected()) {
       status("请先登录 NAccount 后再进行喜欢、收藏或关注。", "error");
       return;
     }
+    const current = generation;
+    updating = true;
+    paint();
     try {
       const updated = await api(`/v1/me/games/${activePublicationId}/social/${kind}`, {
         method: "PUT",
         body: { enabled: !currentFlag },
       });
-      state = { ...state, ...updated };
-      paint();
+      if (current === generation) state = { ...state, ...updated };
     } catch (err) {
-      status(`互动失败：${err.message}`, "error");
+      if (current === generation) status(`互动失败：${err.message}`, "error");
+    } finally {
+      if (current === generation) {
+        updating = false;
+        paint();
+      }
     }
   }
 
@@ -383,22 +394,25 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
   async function syncPublication(publicationId, force = false) {
     const nextId = publicationId || "";
     const cacheKey = `${connected() ? "auth" : "anon"}:${nextId}`;
-    if (!force && nextId && cacheKey === loadedSocialKey) return;
+    if (!force && nextId && cacheKey === socialKey) return;
+    const current = ++generation;
     activePublicationId = nextId;
-    loadedSocialKey = "";
+    socialKey = cacheKey;
+    updating = false;
     activeCreatorId = "";
+    state = { likeCount: 0, bookmarkCount: 0, followerCount: 0 };
+    creatorLine.textContent = "创作者加载中…";
+    creatorBio.textContent = "";
+    paint();
     if (!activePublicationId) {
       creatorLine.textContent = "暂无作品";
-      creatorBio.textContent = "";
-      paint();
       return;
     }
     try {
       const data = connected()
         ? await api(`/v1/me/games/${activePublicationId}/social`)
         : await api(`/v1/games/feed/${activePublicationId}/social`, { publicRead: true });
-      if (nextId !== activePublicationId) return;
-      loadedSocialKey = cacheKey;
+      if (current !== generation) return;
       activeCreatorId = data.creator?.id || "";
       creatorLine.textContent = data.creator?.displayName || "GameWars 创作者";
       creatorBio.textContent = data.creator?.bio || "独立游戏创作者";
@@ -412,6 +426,8 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
       };
       paint();
     } catch {
+      if (current !== generation) return;
+      socialKey = "";
       creatorLine.textContent = "GameWars 创作者";
       creatorBio.textContent = "";
       paint();
@@ -422,7 +438,8 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
     element: card,
     syncPublication,
     invalidate() {
-      loadedSocialKey = "";
+      generation += 1;
+      socialKey = "";
     },
   };
 }
@@ -478,10 +495,10 @@ export function createPrewarmScheduler(isPlaying) {
             cursor += 1;
             try {
               const res = await fetch(url, { signal: ctrl.signal, credentials: "omit" });
-              if (res.ok) {
-                await res.arrayBuffer();
-                remember(url);
-              }
+              if (res.ok && res.body) {
+                await res.body.pipeTo(new WritableStream(), { signal: ctrl.signal });
+                if (!ctrl.signal.aborted) remember(url);
+              } else await res.body?.cancel();
             } catch {
               // 切卡或进入开玩态时由 AbortController 主动熔断
             }

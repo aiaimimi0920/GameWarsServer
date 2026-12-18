@@ -79,12 +79,9 @@ function classifyBucket(request: Request, pathname: string): BucketKind | null {
   return "public";
 }
 
-function evictIfNeeded(now: number): void {
+function evictIfNeeded(): void {
   if (windows.size < MAX_TRACKED_KEYS) return;
-  for (const [key, entry] of windows) {
-    if (entry.resetAt <= now) windows.delete(key);
-    if (windows.size < MAX_TRACKED_KEYS) return;
-  }
+  // 固定窗口按创建顺序插入，过期重建先删后插，最早到期的始终在队首。
   const oldest = windows.keys().next().value;
   if (oldest !== undefined) windows.delete(oldest);
 }
@@ -93,7 +90,7 @@ function checkMemoryWindow(key: string, limit: number, now: number): void {
   const existing = windows.get(key);
   if (!existing || existing.resetAt <= now) {
     windows.delete(key);
-    evictIfNeeded(now);
+    evictIfNeeded();
     windows.set(key, { count: 1, resetAt: now + WINDOW_MS });
     return;
   }

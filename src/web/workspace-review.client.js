@@ -96,6 +96,7 @@ export function createReviewerPanel({ setBanner, onReviewed }) {
 
   function mountAuditSlice(slice) {
     if (!auditVersion || !auditTicket) return;
+    reviewBridge.resetSession();
     activeAuditSlice = slice;
     auditVideo.src = `${auditTicket.basePath}/${slice.clipPath}`;
     auditVideo.play?.().catch(() => {});
@@ -173,6 +174,9 @@ export function createReviewerPanel({ setBanner, onReviewed }) {
         },
       });
       verifierBox.hidden = true;
+      auditVideo.pause();
+      auditVideo.removeAttribute("src");
+      auditVideo.load();
       reviewBridge.resetSession();
       auditIframe = null;
       activeAuditSlice = null;

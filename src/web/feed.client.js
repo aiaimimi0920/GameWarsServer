@@ -37,6 +37,9 @@ function bootFeed() {
   let activeMode = "slice";
   let capsuleExpanded = false;
   let activeIframe = null;
+  let renderedItem = null;
+  let pageController = null;
+  let appending = false;
   const prewarm = createPrewarmScheduler(() => playing);
   const clipDeckCache = new WeakMap();
   const getClipDeck = (item) => {
@@ -228,6 +231,8 @@ function bootFeed() {
   function paintCurrentCard() {
     const item = currentItem();
     if (!item) {
+      renderedItem = null;
+      socialCard.invalidate();
       destroyActiveGame();
       prewarm.stop();
       video.pause?.();
@@ -245,21 +250,26 @@ function bootFeed() {
     if (viewport.dataset) viewport.dataset.orientation = item.orientation || "landscape";
     counterBadge.textContent = `游戏 ${gameIndex + 1}/${items.length} · 片段 ${clipIndex + 1}/${clips.length}`;
 
-    clipPills.replaceChildren();
-    for (const [idx, c] of clips.entries()) {
-      const pill = node(
-        "button",
-        c.kind === "overview" ? "概览短片" : `爽点 ${c.ordinal} · ${c.title}`,
-        "gf-clip-pill",
-      );
-      pill.type = "button";
+    if (renderedItem !== item) {
+      renderedItem = item;
+      clipPills.replaceChildren();
+      for (const [idx, c] of clips.entries()) {
+        const pill = node(
+          "button",
+          c.kind === "overview" ? "概览短片" : `爽点 ${c.ordinal} · ${c.title}`,
+          "gf-clip-pill",
+        );
+        pill.type = "button";
+        pill.addEventListener("click", () => {
+          if (playing || idx === clipIndex) return;
+          clipIndex = idx;
+          paintCurrentCard();
+        });
+        clipPills.append(pill);
+      }
+    }
+    for (const [idx, pill] of Array.from(clipPills.children).entries()) {
       pill.setAttribute("aria-pressed", String(idx === clipIndex));
-      pill.addEventListener("click", () => {
-        if (playing) return;
-        clipIndex = idx;
-        paintCurrentCard();
-      });
-      clipPills.append(pill);
     }
 
     loadoutBox.replaceChildren(
@@ -377,7 +387,18 @@ function bootFeed() {
     const target = gameIndex + delta;
     if (target < 0) return;
     if (target >= items.length && nextAfter && !socialFilter) {
-      await fetchPublicPage(nextAfter, true);
+      if (appending) return;
+      const current = pageController;
+      appending = true;
+      try {
+        await fetchPublicPage(nextAfter, true);
+        if (current !== pageController || target !== gameIndex + delta || playing) return;
+      } catch (err) {
+        if (!current.signal.aborted) setStatus(`加载下一页失败：${err.message}`, "error");
+        return;
+      } finally {
+        if (current === pageController) appending = false;
+      }
     }
     if (target < items.length) {
       destroyActiveGame();
@@ -395,7 +416,9 @@ function bootFeed() {
     if (orientationFilter) params.set("orientation", orientationFilter);
     if (searchQuery) params.set("q", searchQuery);
     if (after) params.set("after", after);
-    const page = await api(`/v1/games/feed?${params}`, { publicRead: true, reload });
+    const { signal } = pageController;
+    const page = await api(`/v1/games/feed?${params}`, { publicRead: true, reload, signal });
+    if (signal.aborted) return;
     const valid = (page.items || []).filter(
       (entry) => Array.isArray(entry?.climaxSlices) && entry.climaxSlices.length > 0,
     );
@@ -414,6 +437,11 @@ function bootFeed() {
   }
 
   async function loadFeed(reload = false) {
+    pageController?.abort();
+    pageController = new AbortController();
+    const { signal } = pageController;
+    appending = false;
+    prewarm.stop();
     destroyActiveGame();
     try {
       const share = readShareParams();
@@ -423,7 +451,9 @@ function bootFeed() {
         const shared = await api(`/v1/games/feed/${encodeURIComponent(share.publication)}`, {
           publicRead: true,
           reload,
+          signal,
         });
+        if (signal.aborted) return;
         const idx = buildClipDeck(shared).findIndex((clip) =>
           share.slice === "~overview"
             ? clip.kind === "overview"
@@ -439,12 +469,16 @@ function bootFeed() {
         return;
       }
       if (socialFilter) {
-        const list = await api(`/v1/me/game-social?kind=${encodeURIComponent(socialFilter)}`);
+        const list = await api(`/v1/me/game-social?kind=${encodeURIComponent(socialFilter)}`, {
+          signal,
+        });
+        if (signal.aborted) return;
         const fullItems = await Promise.all(
           (list.items || []).map((entry) =>
-            api(`/v1/games/feed/${entry.publicationId}`, { publicRead: true }),
+            api(`/v1/games/feed/${entry.publicationId}`, { publicRead: true, signal }),
           ),
         );
+        if (signal.aborted) return;
         items = fullItems;
         nextAfter = null;
         gameIndex = 0;
@@ -455,6 +489,7 @@ function bootFeed() {
       }
       await fetchPublicPage("", false, reload);
     } catch (err) {
+      if (signal.aborted) return;
       items = [];
       nextAfter = null;
       paintCurrentCard();

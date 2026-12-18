@@ -9,6 +9,7 @@ export class HttpError extends Error {
 }
 
 export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
 
 export function json(body: unknown, status = 200): Response {
   return Response.json(body, {
@@ -37,9 +38,17 @@ export function revision(value: unknown): number {
   return Number(value);
 }
 
-export async function readJson(request: Request): Promise<Record<string, unknown>> {
+export async function readJson(
+  request: Request,
+  limit = 8192,
+  tooLarge = "BODY_TOO_LARGE",
+): Promise<Record<string, unknown>> {
   if (request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json") {
     throw new HttpError(415, "JSON_REQUIRED");
+  }
+  if (Number(request.headers.get("content-length")) > limit) {
+    await request.body?.cancel();
+    throw new HttpError(413, tooLarge);
   }
   const reader = request.body?.getReader();
   if (!reader) throw new HttpError(400, "INVALID_JSON");
@@ -50,25 +59,25 @@ export async function readJson(request: Request): Promise<Record<string, unknown
       const { value, done } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > 8192) {
+      if (size > limit) {
         await reader.cancel();
-        throw new HttpError(413, "BODY_TOO_LARGE");
+        throw new HttpError(413, tooLarge);
       }
       chunks.push(value);
     }
   } finally {
     reader.releaseLock();
   }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
+  const bytes = chunks.length === 1 && chunks[0] ? chunks[0] : new Uint8Array(size);
+  if (chunks.length > 1) {
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    }
   }
   try {
-    const body: unknown = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
-    );
+    const body: unknown = JSON.parse(UTF8_DECODER.decode(bytes));
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
     return body as Record<string, unknown>;
   } catch {

@@ -251,6 +251,7 @@ function initGameWorkbench() {
   async function loadOwnerVersions(gameId) {
     try {
       const res = await api(`/v1/games/${gameId}/versions`);
+      if (selectedGame?.id !== gameId) return;
       ownerVersionsBox.replaceChildren();
       for (const v of res.items || []) {
         const card = node("div", "", "row-card");
@@ -310,6 +311,10 @@ function initGameWorkbench() {
       (f) => normalizeRelativePath(f) === "gamewars.game.json",
     );
     if (!manifestFile) return;
+    if (manifestFile.size > 256 * 1024) {
+      setBanner("清单超过 256 KiB。", "error");
+      return;
+    }
     try {
       const manifest = JSON.parse(await manifestFile.text());
       const matched = manifest.slug ? myGames.find((g) => g.slug === manifest.slug) : null;
@@ -338,6 +343,7 @@ function initGameWorkbench() {
 
   bundleForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (uploadSubmit.disabled) return;
     if (!selectedGame) {
       setBanner("请先在上方列表选中要上传版本的游戏。", "error");
       return;
@@ -352,10 +358,23 @@ function initGameWorkbench() {
       setBanner("所选目录根部缺少 gamewars.game.json 清单文件。", "error");
       return;
     }
+    const game = selectedGame;
+    const label = verLabelInput.value.trim();
+    const controller = new AbortController();
+    uploadSubmit.disabled = true;
     try {
-      const manifest = JSON.parse(await manifestFile.text());
       byPath.delete("gamewars.game.json");
       const entries = [...byPath.entries()];
+      if (manifestFile.size > 256 * 1024 || !entries.length || entries.length > 512) {
+        throw new Error("清单不得超过 256 KiB，游戏文件数须为 1–512。");
+      }
+      let total = 0;
+      for (const [path, file] of entries) {
+        if (!file.size || file.size > 32 * 1024 * 1024) throw new Error(`分块大小无效：${path}`);
+        total += file.size;
+      }
+      if (total > 1024 ** 3) throw new Error("游戏总大小超过 1 GiB。");
+      const manifest = JSON.parse(await manifestFile.text());
       const filesMeta = new Array(entries.length);
       const filesBySha = new Map();
       // 4 路有界并发计算本地分块 SHA-256 并仅保留轻量 File 句柄，兼顾多核吞吐与有界内存占用
@@ -364,7 +383,7 @@ function initGameWorkbench() {
       const hashWorkers = Math.min(4, entries.length);
       await Promise.all(
         Array.from({ length: hashWorkers }, async () => {
-          while (hashCursor < entries.length) {
+          while (!controller.signal.aborted && hashCursor < entries.length) {
             const idx = hashCursor;
             hashCursor += 1;
             const [relPath, fileObj] = entries[idx];
@@ -380,16 +399,16 @@ function initGameWorkbench() {
         }),
       );
       const createPayload = {
-        label: verLabelInput.value.trim(),
-        gameRevision: selectedGame.revision,
+        label,
+        gameRevision: game.revision,
         manifest,
         files: filesMeta,
       };
       const opCreate = operationKey("version:create", {
-        g: selectedGame.id,
+        g: game.id,
         l: createPayload.label,
       });
-      const ver = await api(`/v1/games/${selectedGame.id}/versions`, {
+      const ver = await api(`/v1/games/${game.id}/versions`, {
         method: "POST",
         key: opCreate.key,
         body: createPayload,
@@ -402,20 +421,19 @@ function initGameWorkbench() {
       const workerCount = Math.min(4, missingList.length);
       await Promise.all(
         Array.from({ length: workerCount }, async () => {
-          while (cursor < missingList.length) {
+          while (!controller.signal.aborted && cursor < missingList.length) {
             const idx = cursor;
             cursor += 1;
             const missing = missingList[idx];
             const srcFile = filesBySha.get(missing.sha256);
             if (!srcFile) throw new Error(`本地分块缺失：${missing.sha256}`);
-            const chunkBuf = await srcFile.arrayBuffer();
             await withResponse(
-              `/v1/games/${selectedGame.id}/versions/${ver.id}/blobs/${missing.sha256}`,
-              { method: "PUT", raw: true, body: chunkBuf },
+              `/v1/games/${game.id}/versions/${ver.id}/blobs/${missing.sha256}`,
+              { method: "PUT", raw: true, body: srcFile, signal: controller.signal },
               (res) => res.json(),
             );
             completedCount += 1;
-            completedBytes += chunkBuf.byteLength;
+            completedBytes += srcFile.size;
             setBanner(
               `正在 4 路并发上传缺失分块 ${completedCount}/${missingList.length}（${formatBytes(completedBytes)} / ${formatBytes(totalMissingBytes)}）…`,
             );
@@ -423,7 +441,7 @@ function initGameWorkbench() {
         }),
       );
       const opSub = operationKey("version:submit", { v: ver.id, rev: ver.revision });
-      await api(`/v1/games/${selectedGame.id}/versions/${ver.id}/submit`, {
+      await api(`/v1/games/${game.id}/versions/${ver.id}/submit`, {
         method: "POST",
         key: opSub.key,
         body: { revision: ver.revision },
@@ -432,9 +450,12 @@ function initGameWorkbench() {
         `版本 ${ver.label} 去重上传并提审完成（新传 ${missingList.length} 块，去重复用 ${Math.max(0, filesBySha.size - missingList.length)} 块）！`,
         "success",
       );
-      await loadOwnerVersions(selectedGame.id);
+      if (selectedGame?.id === game.id) await loadOwnerVersions(game.id);
     } catch (err) {
+      controller.abort();
       setBanner(`上传或提审失败：${err.message}`, "error");
+    } finally {
+      uploadSubmit.disabled = false;
     }
   });
 

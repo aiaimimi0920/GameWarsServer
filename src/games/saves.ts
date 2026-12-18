@@ -1,4 +1,4 @@
-import { exactFields, HttpError, json } from "../http";
+import { exactFields, HttpError, json, readJson } from "../http";
 import { bytesToHex } from "../traffic/cache";
 import { isMissingGamesTable } from "./records";
 
@@ -8,6 +8,7 @@ const MAX_SLOTS_PER_GAME = 16;
 const ALLOWED_PLATFORMS = new Set(["web", "ios", "android", "ipados", "android-tablet", "pc"]);
 const SAVE_ENCODER = new TextEncoder();
 const SAVE_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+const principalHashes = new Map<string, string>();
 
 export async function sha256HexFromBytes(bytes: Uint8Array): Promise<string> {
   const view =
@@ -18,41 +19,16 @@ export async function sha256HexFromBytes(bytes: Uint8Array): Promise<string> {
   return bytesToHex(new Uint8Array(digest));
 }
 
-async function readBoundedSaveBody(request: Request): Promise<Record<string, unknown>> {
-  if (request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json") {
-    throw new HttpError(415, "JSON_REQUIRED");
+async function savePrincipalHash(principal: string) {
+  const cached = principalHashes.get(principal);
+  if (cached) return cached;
+  const hash = (await sha256HexFromBytes(SAVE_ENCODER.encode(principal))).slice(0, 24);
+  if (principalHashes.size >= 256) {
+    const oldest = principalHashes.keys().next().value;
+    if (oldest !== undefined) principalHashes.delete(oldest);
   }
-  const reader = request.body?.getReader();
-  if (!reader) throw new HttpError(400, "INVALID_JSON");
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_SAVE_JSON_BYTES) {
-        await reader.cancel();
-        throw new HttpError(413, "SAVE_PAYLOAD_TOO_LARGE");
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-  try {
-    const parsed: unknown = JSON.parse(SAVE_DECODER.decode(merged));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-    return parsed as Record<string, unknown>;
-  } catch {
-    throw new HttpError(400, "INVALID_JSON");
-  }
+  principalHashes.set(principal, hash);
+  return hash;
 }
 
 export async function listGameSaves(
@@ -119,15 +95,31 @@ export async function getGameSave(
   }
   const obj = await bucket.get(row.object_key);
   if (!obj) throw new HttpError(409, "SAVE_OBJECT_MISSING");
-  const data: unknown = JSON.parse(await obj.text());
-  return json({
+  if (obj.size !== row.size || obj.size > MAX_SAVE_JSON_BYTES) {
+    await obj.body.cancel();
+    throw new Error("SAVE_SIZE_MISMATCH");
+  }
+  const bytes = new Uint8Array(await obj.arrayBuffer());
+  const hash = obj.checksums.sha256;
+  const digest = hash ? bytesToHex(new Uint8Array(hash)) : await sha256HexFromBytes(bytes);
+  if (digest !== row.sha256) throw new Error("SAVE_CHECKSUM_MISMATCH");
+  // R2 输入仍须是单个完整 JSON 值，不能让尾随字段改写外层 revision 等元数据。
+  const data = SAVE_DECODER.decode(bytes);
+  JSON.parse(data);
+  const metadata = JSON.stringify({
     slot: row.slot,
     revision: row.revision,
     size: row.size,
     sha256: row.sha256,
     clientPlatform: row.client_platform,
     updatedAt: row.updated_at,
-    data,
+  });
+  return new Response(`${metadata.slice(0, -1)},"data":${data}}`, {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
   });
 }
 
@@ -147,6 +139,19 @@ export async function putGameSave(
   ) {
     throw new HttpError(400, "INVALID_IDEMPOTENCY_KEY");
   }
+
+  const body = await readJson(request, MAX_SAVE_JSON_BYTES, "SAVE_PAYLOAD_TOO_LARGE");
+  exactFields(body, ["expectedRevision", "clientPlatform", "data"]);
+  if (
+    typeof body.expectedRevision !== "number" ||
+    !Number.isSafeInteger(body.expectedRevision) ||
+    body.expectedRevision < 0
+  ) {
+    throw new HttpError(400, "INVALID_REVISION");
+  }
+  const platform = typeof body.clientPlatform === "string" ? body.clientPlatform : "web";
+  if (!ALLOWED_PLATFORMS.has(platform)) throw new HttpError(400, "INVALID_CLIENT_PLATFORM");
+  if (body.data === undefined) throw new HttpError(400, "INVALID_SAVE_DATA");
 
   interface PrevSaveRow {
     revision: number;
@@ -175,44 +180,35 @@ export async function putGameSave(
   }
   if (!game) throw new HttpError(404, "NOT_FOUND");
 
-  const body = await readBoundedSaveBody(request);
-  exactFields(body, ["expectedRevision", "clientPlatform", "data"]);
-  if (
-    typeof body.expectedRevision !== "number" ||
-    !Number.isSafeInteger(body.expectedRevision) ||
-    body.expectedRevision < 0
-  ) {
-    throw new HttpError(400, "INVALID_REVISION");
+  const conflict = (prev?.revision ?? 0) !== body.expectedRevision;
+  if (conflict && (!rawIdem || prev?.revision !== body.expectedRevision + 1)) {
+    return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: prev?.revision ?? 0 }, 409);
   }
-  const platform = typeof body.clientPlatform === "string" ? body.clientPlatform : "web";
-  if (!ALLOWED_PLATFORMS.has(platform)) throw new HttpError(400, "INVALID_CLIENT_PLATFORM");
-  if (body.data === undefined) throw new HttpError(400, "INVALID_SAVE_DATA");
 
   const serialized = SAVE_ENCODER.encode(JSON.stringify(body.data));
   if (serialized.byteLength < 1 || serialized.byteLength > MAX_SAVE_JSON_BYTES) {
     throw new HttpError(413, "SAVE_PAYLOAD_TOO_LARGE");
   }
-  if ((prev?.revision ?? 0) !== body.expectedRevision) {
-    if (rawIdem && prev && prev.revision === body.expectedRevision + 1) {
-      const retrySha = await sha256HexFromBytes(serialized);
-      if (retrySha === prev.sha256) {
-        return json({
-          slot,
-          revision: prev.revision,
-          size: prev.size,
-          sha256: prev.sha256,
-          clientPlatform: prev.client_platform,
-          updatedAt: prev.updated_at,
-        });
-      }
+  if (conflict && prev) {
+    if (
+      serialized.byteLength === prev.size &&
+      (await sha256HexFromBytes(serialized)) === prev.sha256
+    ) {
+      return json({
+        slot,
+        revision: prev.revision,
+        size: prev.size,
+        sha256: prev.sha256,
+        clientPlatform: prev.client_platform,
+        updatedAt: prev.updated_at,
+      });
     }
     return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: prev?.revision ?? 0 }, 409);
   }
-  const [sha256, principalFullHash] = await Promise.all([
+  const [sha256, principalHash] = await Promise.all([
     sha256HexFromBytes(serialized),
-    sha256HexFromBytes(SAVE_ENCODER.encode(principal)),
+    savePrincipalHash(principal),
   ]);
-  const principalHash = principalFullHash.slice(0, 24);
   const nextRevision = body.expectedRevision + 1;
   const objectKey = `game-saves/${principalHash}/${gameId}/${slot}/r${nextRevision}-${crypto.randomUUID()}`;
   const now = Date.now();

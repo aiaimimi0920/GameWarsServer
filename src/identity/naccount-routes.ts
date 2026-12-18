@@ -53,30 +53,33 @@ async function login(request: Request, env: NAccountEnv) {
     : cookie(request, flowCookie) || randomSecret();
   const state = randomSecret();
   const verifier = randomSecret();
-  const stateHash = await hash(state);
   const old = cookie(request, flowCookie);
-  if (old)
-    await env.DB.prepare("DELETE FROM auth_transactions WHERE browser_hash = ?")
-      .bind(await hash(old))
-      .run();
-  await env.DB.prepare("DELETE FROM auth_transactions WHERE browser_hash = ?")
-    .bind(await hash(browser))
-    .run();
-  const inserted =
-    await env.DB.prepare(`INSERT INTO auth_transactions(state_hash,browser_hash,verifier,expires_at)
-    SELECT ?,?,?,? WHERE (SELECT count(*) FROM auth_transactions) < 1000`)
-      .bind(
-        stateHash,
-        await hash(browser),
-        await seal(
-          env,
-          JSON.stringify({ verifier, destination }),
-          authContext(env, `login:${stateHash}`),
-        ),
-        Date.now() + 300000,
-      )
-      .run();
-  if (inserted.meta.changes !== 1) throw new HttpError(429, "LOGIN_CAPACITY_EXCEEDED");
+  const [stateHash, browserHash, oldHash, challenge] = await Promise.all([
+    hash(state),
+    hash(browser),
+    old && old !== browser ? hash(old) : null,
+    pkce(verifier),
+  ]);
+  const sealed = await seal(
+    env,
+    JSON.stringify({ verifier, destination }),
+    authContext(env, `login:${stateHash}`),
+  );
+  // 同一浏览器的新事务在一次批处理内替换旧事务，仍由 SQL 强制容量上限。
+  const [, inserted] = await env.DB.batch([
+    env.DB.prepare("DELETE FROM auth_transactions WHERE browser_hash IN (?, ?)").bind(
+      browserHash,
+      oldHash,
+    ),
+    env.DB.prepare(`INSERT INTO auth_transactions(state_hash,browser_hash,verifier,expires_at)
+      SELECT ?,?,?,? WHERE (SELECT count(*) FROM auth_transactions) < 1000`).bind(
+      stateHash,
+      browserHash,
+      sealed,
+      Date.now() + 300000,
+    ),
+  ]);
+  if (inserted?.meta.changes !== 1) throw new HttpError(429, "LOGIN_CAPACITY_EXCEEDED");
   const url = new URL(authorization_endpoint);
   url.search = new URLSearchParams({
     client_id: config.clientId,
@@ -84,7 +87,7 @@ async function login(request: Request, env: NAccountEnv) {
     response_type: "code",
     scope: "openid profile",
     state,
-    code_challenge: await pkce(verifier),
+    code_challenge: challenge,
     code_challenge_method: "S256",
   }).toString();
   return redirect(url.href, [cookieHeader(flowCookie, browser, 300)]);
@@ -97,11 +100,11 @@ async function callback(request: Request, env: NAccountEnv) {
   const browser = cookie(request, flowCookie);
   if (!/^[0-9a-f]{64}$/.test(state) || !browser || params.getAll("state").length !== 1)
     throw new HttpError(400, "AUTH_CALLBACK_REJECTED");
-  const stateHash = await hash(state);
+  const [stateHash, browserHash] = await Promise.all([hash(state), hash(browser)]);
   const flow = await env.DB.prepare(
     "UPDATE auth_transactions SET consumed = 1 WHERE state_hash = ? AND browser_hash = ? AND expires_at > ? AND consumed = 0 RETURNING verifier",
   )
-    .bind(stateHash, await hash(browser), Date.now())
+    .bind(stateHash, browserHash, Date.now())
     .first<{ verifier: string }>();
   if (!flow) throw new HttpError(400, "AUTH_CALLBACK_REJECTED");
   const clearFlow = cookieHeader(flowCookie, "", 0);
@@ -144,14 +147,12 @@ async function callback(request: Request, env: NAccountEnv) {
         identity.principal,
         await seal(env, result.access_token, authContext(env, `session:${hashedSession}`)),
         await hash(csrf),
-        await hash(browser),
+        browserHash,
         identity.expiresAt,
         stateHash,
         Date.now(),
       ),
-      env.DB.prepare("DELETE FROM auth_transactions WHERE browser_hash = ?").bind(
-        await hash(browser),
-      ),
+      env.DB.prepare("DELETE FROM auth_transactions WHERE browser_hash = ?").bind(browserHash),
     ]);
     if (created[0]?.meta.changes !== 1) throw new HttpError(400, "AUTH_CALLBACK_CANCELLED");
     const previous = cookie(request, sessionCookie);

@@ -189,28 +189,19 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
       const mapKey = `${gameId}:${slot}`;
       try {
         if (allowCloudSave && gameId && connected()) {
-          const hadCachedRev = saveRevisions.has(mapKey);
-          if (!hadCachedRev) {
+          if (!saveRevisions.has(mapKey)) {
             const cur = await api(`/v1/me/games/${gameId}/saves/${encodeURIComponent(slot)}`);
             saveRevisions.set(mapKey, cur.revision || 0);
           }
-          let saved;
-          try {
-            saved = await api(`/v1/me/games/${gameId}/saves/${encodeURIComponent(slot)}`, {
-              method: "PUT",
-              body: {
-                expectedRevision: saveRevisions.get(mapKey) || 0,
-                clientPlatform: "web",
-                data: data.data,
-              },
-            });
-          } catch (firstErr) {
-            if (firstErr.status === 409 && hadCachedRev) {
-              const cur = await api(`/v1/me/games/${gameId}/saves/${encodeURIComponent(slot)}`);
-              saveRevisions.set(mapKey, cur.revision || 0);
-            }
-            throw firstErr;
-          }
+          // 冲突时由下方统一清除版本，下次显式操作再读取，避免立即回读后又丢弃。
+          const saved = await api(`/v1/me/games/${gameId}/saves/${encodeURIComponent(slot)}`, {
+            method: "PUT",
+            body: {
+              expectedRevision: saveRevisions.get(mapKey) || 0,
+              clientPlatform: "web",
+              data: data.data,
+            },
+          });
           saveRevisions.set(mapKey, saved.revision);
           onSaveSynced?.(slot, saved.revision);
           reply({
@@ -341,6 +332,11 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
         closeBoundPort();
         boundPort = incomingPort;
         boundPort.onmessage = (portEvt) => {
+          if (
+            portEvt.data?.type === "gamewars:sdk-hello" ||
+            portEvt.data?.sessionId !== boundSessionId
+          )
+            return;
           const cur = getSession();
           if (!cur || cur.iframe !== boundIframe) return;
           void dispatchBridgeMessage(cur, boundSessionId, portEvt.data);

@@ -1,10 +1,5 @@
 import { exactFields, HttpError, readJson, revision, uuid } from "../http";
-import {
-  cachedPublicJson,
-  parseEdgeTtl,
-  type TrafficCacheEnv,
-  withPublicEdgeCache,
-} from "../traffic/cache";
+import { parseEdgeTtl, type TrafficCacheEnv, withPublicEdgeCache } from "../traffic/cache";
 import {
   parseGameControls,
   parseGameLabel,
@@ -38,45 +33,6 @@ export interface GameEnv extends ReviewConfig, TrafficCacheEnv {
   OBJECTS: R2Bucket;
 }
 
-async function readManifestBundleJson(request: Request): Promise<Record<string, unknown>> {
-  if (request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json") {
-    throw new HttpError(415, "JSON_REQUIRED");
-  }
-  const reader = request.body?.getReader();
-  if (!reader) throw new HttpError(400, "INVALID_JSON");
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > 256 * 1024) {
-        await reader.cancel();
-        throw new HttpError(413, "BODY_TOO_LARGE");
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-  try {
-    const parsed: unknown = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(merged),
-    );
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-    return parsed as Record<string, unknown>;
-  } catch {
-    throw new HttpError(400, "INVALID_JSON");
-  }
-}
-
 export async function publicGameRoutes(
   request: Request,
   env: GameEnv,
@@ -87,25 +43,14 @@ export async function publicGameRoutes(
   const publicTtl = parseEdgeTtl(env.PUBLIC_EDGE_CACHE_SECONDS, 300);
 
   if (url.pathname === "/v1/games/feed") {
-    return withPublicEdgeCache(
-      request,
-      publicTtl,
-      async (upstream) =>
-        cachedPublicJson(upstream, await listGameFeed(env.DB, new URL(upstream.url))),
-      ctx,
-    );
+    return withPublicEdgeCache(request, publicTtl, () => listGameFeed(env.DB, url), ctx);
   }
   const feedMatch = /^\/v1\/games\/feed\/([0-9a-f-]{36})$/.exec(url.pathname);
   if (feedMatch) {
     const pubId = feedMatch[1] ?? "";
     if (!uuid.test(pubId)) throw new HttpError(404, "NOT_FOUND");
     if (url.search) throw new HttpError(400, "INVALID_QUERY");
-    return withPublicEdgeCache(
-      request,
-      publicTtl,
-      async (upstream) => cachedPublicJson(upstream, await getPublicGameFeedItem(env.DB, pubId)),
-      ctx,
-    );
+    return withPublicEdgeCache(request, publicTtl, () => getPublicGameFeedItem(env.DB, pubId), ctx);
   }
 
   const playMatch = /^\/v1\/games\/play\/([0-9a-f-]{36})\/(.+)$/.exec(url.pathname);
@@ -180,7 +125,7 @@ export async function authenticatedGameRoutes(
     if (!uuid.test(gameId)) throw new HttpError(404, "NOT_FOUND");
     if (method === "GET") return listOwnerGameVersions(env.DB, gameId, principal);
     if (method === "POST") {
-      const body = await readManifestBundleJson(request);
+      const body = await readJson(request, 256 * 1024);
       exactFields(body, ["label", "gameRevision", "manifest", "files"]);
       const bundle = validateGameBundleInput(body.manifest, body.files);
       return createGameVersion(

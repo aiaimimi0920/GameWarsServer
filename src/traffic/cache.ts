@@ -6,7 +6,6 @@ export interface TrafficCacheEnv {
 const MAX_IF_NONE_MATCH_LENGTH = 512;
 const INTERNAL_FRESH_UNTIL = "X-Edge-Fresh-Until";
 const INTERNAL_DOWNSTREAM_CC = "X-Downstream-Cache-Control";
-const inflightRefreshes = new Set<string>();
 
 export function parseEdgeTtl(raw: string | undefined, maxSeconds: number): number {
   if (!raw) return 0;
@@ -71,25 +70,43 @@ export function notModified(headers: HeadersInit): Response {
   return new Response(null, { status: 304, headers: filtered });
 }
 
-export async function cachedPublicJson(
-  request: Request,
-  response: Response,
-  maxAge = 5,
-  sMaxAge = 60,
-  swr = 300,
-): Promise<Response> {
-  if (response.status !== 200 || !["GET", "HEAD"].includes(request.method)) return response;
-  const text = await response.text();
-  const etag = await etagOf(text);
-  const headers = new Headers(response.headers);
-  headers.set("ETag", etag);
-  headers.set(
-    "Cache-Control",
-    `public, max-age=${maxAge}, s-maxage=${sMaxAge}, stale-while-revalidate=${swr}`,
-  );
-  headers.set("X-Content-Type-Options", "nosniff");
-  if (ifNoneMatch(request, etag)) return notModified(headers);
-  return new Response(request.method === "HEAD" ? null : text, { status: 200, headers });
+interface PublicJson {
+  bytes: Uint8Array;
+  etag: string;
+  cacheControl: string;
+}
+
+interface Flight {
+  result: Promise<PublicJson>;
+  writing?: Promise<void>;
+}
+
+// 跨请求只共享公开 JSON 字节与标量，不共享绑定请求上下文的流或 Response。
+const flights = new Map<string, Flight>();
+const MAX_FLIGHTS = 32;
+
+async function encodePublicJson(
+  load: () => Promise<unknown>,
+  cacheControl: string,
+): Promise<PublicJson> {
+  const bytes = SHARED_TEXT_ENCODER.encode(JSON.stringify(await load()));
+  return { bytes, etag: await etagOf(bytes), cacheControl };
+}
+
+function publicHeaders(data: PublicJson) {
+  return new Headers({
+    "Content-Type": "application/json",
+    "Cache-Control": data.cacheControl,
+    "X-Content-Type-Options": "nosniff",
+    ETag: data.etag,
+  });
+}
+
+function serveJson(request: Request, data: PublicJson, miss = false): Response {
+  const headers = publicHeaders(data);
+  if (miss) headers.set("X-Traffic-Cache", "MISS");
+  if (ifNoneMatch(request, data.etag)) return notModified(headers);
+  return new Response(request.method === "HEAD" ? null : data.bytes, { headers });
 }
 
 export function defaultEdgeCache(): Cache | null {
@@ -97,99 +114,74 @@ export function defaultEdgeCache(): Cache | null {
   return storage?.default ?? null;
 }
 
-async function putIntoEdgeCache(
+function fill(
   cache: Cache,
-  cacheKey: Request,
-  upstream: Response,
-  freshSeconds: number,
-  now: number,
-): Promise<void> {
-  const swrSeconds = Math.min(freshSeconds * 5, 600);
-  const storedHeaders = new Headers(upstream.headers);
-  const downstreamCc = storedHeaders.get("Cache-Control") ?? "";
-  if (downstreamCc) storedHeaders.set(INTERNAL_DOWNSTREAM_CC, downstreamCc);
-  storedHeaders.set(INTERNAL_FRESH_UNTIL, String(now + freshSeconds * 1000));
-  storedHeaders.set("Cache-Control", `public, s-maxage=${freshSeconds + swrSeconds}`);
-  const storedResponse = new Response(upstream.body, { status: 200, headers: storedHeaders });
-  await cache.put(cacheKey, storedResponse).catch(() => {});
+  key: Request,
+  seconds: number,
+  load: () => Promise<unknown>,
+  cacheControl: string,
+  ctx?: ExecutionContext,
+) {
+  const existing = flights.get(key.url);
+  if (existing) return existing.result;
+  const flight: Flight = { result: encodePublicJson(load, cacheControl) };
+  flights.set(key.url, flight);
+  const done = flight.result
+    .then(async (data) => {
+      // 发布、下架或互动成功后，旧查询即便较晚返回也不能回填。
+      if (flights.get(key.url) !== flight) return;
+      const headers = publicHeaders(data);
+      headers.set(INTERNAL_DOWNSTREAM_CC, data.cacheControl);
+      headers.set(INTERNAL_FRESH_UNTIL, String(Date.now() + seconds * 1000));
+      headers.set("Cache-Control", `public, s-maxage=${seconds + Math.min(seconds * 5, 600)}`);
+      flight.writing = cache.put(key, new Response(data.bytes, { headers })).catch(() => {});
+      await flight.writing;
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (flights.get(key.url) === flight) flights.delete(key.url);
+    });
+  if (ctx) ctx.waitUntil(done);
+  else void done;
+  return flight.result;
 }
 
 export async function withPublicEdgeCache(
   request: Request,
   freshSeconds: number,
-  compute: (upstreamRequest: Request) => Promise<Response>,
+  load: () => Promise<unknown>,
   ctx?: ExecutionContext,
-  now = Date.now(),
+  cacheControl = "public, max-age=5, s-maxage=60, stale-while-revalidate=300",
 ): Promise<Response> {
-  if (!["GET", "HEAD"].includes(request.method) || freshSeconds <= 0) {
-    return compute(request);
+  const cache =
+    freshSeconds > 0 && ["GET", "HEAD"].includes(request.method) ? defaultEdgeCache() : null;
+  if (!cache) return serveJson(request, await encodePublicJson(load, cacheControl));
+  const key = new Request(request.url);
+  const hit = await cache.match(key);
+  if (!hit) {
+    if (flights.size >= MAX_FLIGHTS && !flights.has(key.url)) {
+      return serveJson(request, await encodePublicJson(load, cacheControl), true);
+    }
+    return serveJson(request, await fill(cache, key, freshSeconds, load, cacheControl, ctx), true);
   }
-  const cache = defaultEdgeCache();
-  if (!cache) return compute(request);
-
-  const canonicalUrl = new URL(request.url).toString();
-  const cacheKey = new Request(canonicalUrl, { method: "GET" });
-  const hit = await cache.match(cacheKey);
-  if (hit) {
-    const freshUntil = Number(hit.headers.get(INTERNAL_FRESH_UNTIL) ?? "0");
-    const isStale = freshUntil > 0 && now >= freshUntil;
-    if (isStale && !inflightRefreshes.has(canonicalUrl)) {
-      inflightRefreshes.add(canonicalUrl);
-      const refreshJob = (async () => {
-        try {
-          const refreshed = await compute(new Request(canonicalUrl, { method: "GET" }));
-          if (refreshed.status === 200) {
-            await putIntoEdgeCache(cache, cacheKey, refreshed, freshSeconds, Date.now());
-          } else {
-            await refreshed.body?.cancel().catch(() => {});
-          }
-        } catch {
-        } finally {
-          inflightRefreshes.delete(canonicalUrl);
-        }
-      })();
-      if (ctx) ctx.waitUntil(refreshJob);
-      else void refreshJob;
-    }
-
-    const headers = new Headers(hit.headers);
-    const downstreamCc = headers.get(INTERNAL_DOWNSTREAM_CC);
-    if (downstreamCc) headers.set("Cache-Control", downstreamCc);
-    headers.delete(INTERNAL_FRESH_UNTIL);
-    headers.delete(INTERNAL_DOWNSTREAM_CC);
-    headers.set("X-Traffic-Cache", isStale ? "STALE" : "HIT");
-    const etag = headers.get("ETag");
-    if (etag && ifNoneMatch(request, etag)) {
-      await hit.body?.cancel().catch(() => {});
-      return notModified(headers);
-    }
-    if (request.method === "HEAD") {
-      await hit.body?.cancel().catch(() => {});
-      return new Response(null, { status: hit.status, headers });
-    }
-    return new Response(hit.body, { status: hit.status, headers });
+  const freshUntil = Number(hit.headers.get(INTERNAL_FRESH_UNTIL) ?? "0");
+  const isStale = freshUntil > 0 && Date.now() >= freshUntil;
+  if (isStale && flights.size < MAX_FLIGHTS && !flights.has(key.url)) {
+    void fill(cache, key, freshSeconds, load, cacheControl, ctx).catch(() => {});
   }
-
-  const upstream = await compute(new Request(canonicalUrl, { method: "GET" }));
-  if (upstream.status !== 200) return upstream;
-
-  const storeClone = upstream.clone();
-  const storePromise = putIntoEdgeCache(cache, cacheKey, storeClone, freshSeconds, now);
-  if (ctx) ctx.waitUntil(storePromise);
-  else await storePromise;
-
-  const headers = new Headers(upstream.headers);
-  headers.set("X-Traffic-Cache", "MISS");
+  const headers = new Headers(hit.headers);
+  const downstreamCc = headers.get(INTERNAL_DOWNSTREAM_CC);
+  if (downstreamCc) headers.set("Cache-Control", downstreamCc);
+  headers.delete(INTERNAL_FRESH_UNTIL);
+  headers.delete(INTERNAL_DOWNSTREAM_CC);
+  headers.set("X-Traffic-Cache", isStale ? "STALE" : "HIT");
   const etag = headers.get("ETag");
-  if (etag && ifNoneMatch(request, etag)) {
-    await upstream.body?.cancel().catch(() => {});
-    return notModified(headers);
+  const unchanged = etag && ifNoneMatch(request, etag);
+  if (unchanged || request.method === "HEAD") {
+    await hit.body?.cancel();
+    return unchanged ? notModified(headers) : new Response(null, { headers });
   }
-  if (request.method === "HEAD") {
-    await upstream.body?.cancel().catch(() => {});
-    return new Response(null, { status: 200, headers });
-  }
-  return new Response(upstream.body, { status: 200, headers });
+  return new Response(hit.body, { headers });
 }
 
 export async function maybePurgePublicEdgeCache(
@@ -211,6 +203,7 @@ export async function maybePurgePublicEdgeCache(
   const gamePubMatch = /^\/v1\/game-publications\/([0-9a-f-]{36})\/unlist$/.exec(pathname);
   if (publishMatch || gamePubMatch) {
     targets.push(
+      "/v1/games/feed",
       "/v1/games/feed?limit=1",
       "/v1/games/feed?limit=10",
       "/v1/games/feed?limit=20",
@@ -237,10 +230,14 @@ export async function maybePurgePublicEdgeCache(
 
   if (!targets.length) return;
   const deletions = Promise.all(
-    targets.map((p) =>
-      cache.delete(new Request(`${origin}${p}`, { method: "GET" })).catch(() => {}),
-    ),
+    targets.map(async (p) => {
+      const key = new Request(`${origin}${p}`);
+      const pending = flights.get(key.url);
+      flights.delete(key.url);
+      if (pending?.writing) await pending.writing;
+      await cache.delete(key).catch(() => {});
+    }),
   );
-  if (ctx) ctx.waitUntil(deletions);
+  if (ctx && !publishMatch && !gamePubMatch) ctx.waitUntil(deletions);
   else await deletions;
 }

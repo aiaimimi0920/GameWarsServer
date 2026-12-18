@@ -1,11 +1,13 @@
 import { HttpError, json } from "../http";
 import { defaultEdgeCache, ifNoneMatch, notModified } from "../traffic/cache";
 import { inspectMp4DurationMs, MAX_GAME_BLOB_BYTES, safeGamePath } from "./manifest";
+import { publishedFile } from "./published-file";
 import { downloadRange } from "./range";
 import { sha256HexFromBytes } from "./saves";
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const MAX_EDGE_CACHED_BLOB_BYTES = 16 * 1024 * 1024;
+let pendingCacheBytes = 0;
 const SHARED_ENCODER = new TextEncoder();
 
 function exactInput(size: number): TransformStream<Uint8Array, Uint8Array> {
@@ -35,10 +37,19 @@ async function inspectStoredMp4Duration(
   key: string,
   totalSize: number,
 ): Promise<number> {
+  // 相邻 box 头和 mvhd 通常落在同一个小窗口；跳过大 mdat 时重新定位。
+  let start = 0;
+  let window = new Uint8Array(0);
   return inspectMp4DurationMs(totalSize, async (offset, length) => {
-    const slice = await bucket.get(key, { range: { offset, length } });
-    if (!slice) throw new HttpError(409, "BLOB_STORAGE_MISSING");
-    return new Uint8Array(await slice.arrayBuffer());
+    if (offset < start || offset + length > start + window.length) {
+      const size = Math.min(4096, totalSize - offset);
+      const slice = await bucket.get(key, { range: { offset, length: size } });
+      if (!slice) throw new HttpError(409, "BLOB_STORAGE_MISSING");
+      window = new Uint8Array(await slice.arrayBuffer());
+      if (window.length !== size) throw new HttpError(422, "INVALID_CLIP_MP4");
+      start = offset;
+    }
+    return window.subarray(offset - start, offset - start + length);
   });
 }
 
@@ -94,11 +105,10 @@ export async function uploadGameBlob(
 
   const hasBlobRecord = declaredFile.blob_sha === sha256;
   let durationMs: number | null = declaredFile.blob_duration_ms ?? null;
-  let deduplicated = false;
+  const deduplicated = !!(hasBlobRecord && existingObj && existingObj.size === declaredFile.size);
 
-  if (hasBlobRecord && existingObj && existingObj.size === declaredFile.size) {
+  if (deduplicated) {
     await request.body?.cancel();
-    deduplicated = true;
   } else {
     if (!request.body) throw new HttpError(400, "UPLOAD_BODY_REQUIRED");
     if (!existingObj) {
@@ -147,26 +157,30 @@ export async function uploadGameBlob(
         throw error;
       }
     }
-
-    await db
-      .prepare(
-        `INSERT INTO game_blobs (sha256, size, content_type, duration_ms, created_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(sha256) DO NOTHING`,
-      )
-      .bind(sha256, declaredFile.size, declaredFile.content_type, durationMs, Date.now())
-      .run();
   }
 
-  const remaining = await db
+  const missing = db
     .prepare(
       `SELECT COUNT(DISTINCT f.sha256) AS cnt
        FROM game_version_files f
        LEFT JOIN game_blobs b ON b.sha256 = f.sha256
        WHERE f.version_id = ? AND b.sha256 IS NULL`,
     )
-    .bind(versionId)
-    .first<{ cnt: number }>();
+    .bind(versionId);
+  const remaining = deduplicated
+    ? await missing.first<{ cnt: number }>()
+    : (
+        await db.batch<{ cnt: number }>([
+          db
+            .prepare(
+              `INSERT INTO game_blobs (sha256, size, content_type, duration_ms, created_at)
+           VALUES (?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING`,
+            )
+            .bind(sha256, declaredFile.size, declaredFile.content_type, durationMs, Date.now()),
+          missing,
+        ])
+      )[1]?.results[0];
+  if (!remaining) throw new Error("MISSING_BLOB_COUNT");
 
   return json({
     sha256,
@@ -174,7 +188,7 @@ export async function uploadGameBlob(
     contentType: declaredFile.content_type,
     durationMs,
     deduplicated,
-    missingBlobCount: Number(remaining?.cnt ?? 0),
+    missingBlobCount: remaining.cnt,
   });
 }
 
@@ -233,28 +247,41 @@ async function respondWithGameBlob(
   }
   const range = downloadRange(request, file.size, file.sha256.slice(0, 32));
   const r2Key = `game-blobs/${file.sha256}`;
-  const canUseEdgeBlobCache =
-    allowEdgeBlobCache &&
-    !range &&
-    request.method === "GET" &&
-    file.size <= MAX_EDGE_CACHED_BLOB_BYTES;
+  const canUseEdgeBlobCache = allowEdgeBlobCache && file.size <= MAX_EDGE_CACHED_BLOB_BYTES;
   const edgeCache = canUseEdgeBlobCache ? defaultEdgeCache() : null;
   const blobCacheKey = edgeCache
     ? new Request(`https://edge-blob.gamewars.internal/${file.sha256}`, { method: "GET" })
     : null;
 
   if (edgeCache && blobCacheKey) {
-    const hit = await edgeCache.match(blobCacheKey);
-    if (hit && hit.status === 200 && hit.body) {
-      return new Response(hit.body, {
-        status: 200,
+    const contentRange = range
+      ? `bytes ${range.offset}-${range.offset + range.length - 1}/${file.size}`
+      : null;
+    const lookup = range
+      ? new Request(blobCacheKey.url, {
+          headers: { Range: `bytes=${range.offset}-${range.offset + range.length - 1}` },
+        })
+      : blobCacheKey;
+    const hit = await edgeCache.match(lookup);
+    // Cache API 可能忽略 Range；不能把完整的 200 当作切片发送。
+    if (
+      hit?.body &&
+      hit.status === (range ? 206 : 200) &&
+      hit.headers.get("Content-Range") === contentRange &&
+      hit.headers.get("Content-Length") === String(range?.length ?? file.size)
+    ) {
+      if (request.method === "HEAD") await hit.body.cancel();
+      return new Response(request.method === "HEAD" ? null : hit.body, {
+        status: hit.status,
         headers: {
           ...baseHeaders,
-          "Content-Length": String(file.size),
+          "Content-Length": String(range?.length ?? file.size),
+          ...(contentRange ? { "Content-Range": contentRange } : {}),
           "X-GameWars-Blob-Cache": "HIT",
         },
       });
     }
+    await hit?.body?.cancel();
   }
 
   if (request.method === "HEAD") {
@@ -277,8 +304,15 @@ async function respondWithGameBlob(
       },
     });
   }
-  if (edgeCache && blobCacheKey) {
+  // 按整个文件预留并行回填预算；超出预算直接流式返回，不创建额外分支。
+  if (
+    edgeCache &&
+    blobCacheKey &&
+    ctx &&
+    pendingCacheBytes + file.size <= MAX_EDGE_CACHED_BLOB_BYTES
+  ) {
     const [clientBody, cacheBody] = object.body.tee();
+    pendingCacheBytes += file.size;
     const putJob = edgeCache
       .put(
         blobCacheKey,
@@ -291,9 +325,11 @@ async function respondWithGameBlob(
           },
         }),
       )
-      .catch(() => {});
-    if (ctx) ctx.waitUntil(putJob);
-    else await putJob;
+      .catch(() => {})
+      .finally(() => {
+        pendingCacheBytes -= file.size;
+      });
+    ctx.waitUntil(putJob);
     return new Response(clientBody, {
       status: 200,
       headers: {
@@ -317,48 +353,8 @@ export async function streamPublishedGameFile(
   rawPath: string,
   ctx?: ExecutionContext,
 ): Promise<Response> {
-  const cleanPath = safeGamePath(rawPath);
-  const row = await db
-    .prepare(
-      `SELECT p.state AS pub_state, g.state AS game_state, v.state AS ver_state,
-              (v.game_revision = g.revision AND p.version_revision = v.revision) AS current_binding,
-              f.sha256, f.size, f.content_type
-       FROM game_publications p
-       JOIN games g ON g.id = p.game_id
-       JOIN game_versions v ON v.id = p.version_id
-       LEFT JOIN game_version_files f ON f.version_id = v.id AND f.path = ?
-       WHERE p.id = ?`,
-    )
-    .bind(cleanPath, pubId)
-    .first<{
-      pub_state: string;
-      game_state: string;
-      ver_state: string;
-      current_binding: number;
-      sha256: string | null;
-      size: number | null;
-      content_type: string | null;
-    }>();
-  if (!row) throw new HttpError(404, "NOT_FOUND");
-  if (
-    row.pub_state !== "published" ||
-    row.game_state !== "active" ||
-    row.ver_state !== "approved" ||
-    !row.current_binding
-  ) {
-    throw new HttpError(410, "PUBLICATION_UNLISTED");
-  }
-  if (!row.sha256 || row.size === null || !row.content_type) {
-    throw new HttpError(404, "GAME_FILE_NOT_FOUND");
-  }
-  return respondWithGameBlob(
-    request,
-    bucket,
-    { sha256: row.sha256, size: row.size, content_type: row.content_type },
-    "public, no-cache",
-    true,
-    ctx,
-  );
+  const file = await publishedFile(db, pubId, safeGamePath(rawPath));
+  return respondWithGameBlob(request, bucket, file, "public, no-cache", true, ctx);
 }
 
 export async function streamPreviewGameFile(
