@@ -1,3 +1,5 @@
+import { creatorIdForPublication } from "../games/social";
+
 /** 公开只读接口的 ETag（304）、边缘 SWR 后台刷新及发布/下架本机房即时失效。 */
 export interface TrafficCacheEnv {
   PUBLIC_EDGE_CACHE_SECONDS?: string;
@@ -188,6 +190,7 @@ export async function maybePurgePublicEdgeCache(
   request: Request,
   response: Response,
   ctx?: ExecutionContext,
+  db?: D1Database,
 ): Promise<void> {
   if (response.status >= 300 || !["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {
     return;
@@ -198,6 +201,11 @@ export async function maybePurgePublicEdgeCache(
   const url = new URL(request.url);
   const { origin, pathname } = url;
   const targets: string[] = [];
+  const addCreatorTargets = (creatorId: unknown) => {
+    if (typeof creatorId === "string" && /^[0-9a-f]{32}$/.test(creatorId)) {
+      targets.push(`/v1/games/creators/${creatorId}`, `/v1/games/creators/${creatorId}?limit=20`);
+    }
+  };
 
   const publishMatch = /^\/v1\/game-versions\/[0-9a-f-]{36}\/publish$/.test(pathname);
   const gamePubMatch = /^\/v1\/game-publications\/([0-9a-f-]{36})\/unlist$/.exec(pathname);
@@ -210,22 +218,42 @@ export async function maybePurgePublicEdgeCache(
       "/v1/games/feed?limit=10&orientation=landscape",
       "/v1/games/feed?limit=10&orientation=portrait",
     );
+    let pubId: string | null = null;
     if (gamePubMatch) {
-      targets.push(`/v1/games/feed/${gamePubMatch[1]}`, `/v1/games/feed/${gamePubMatch[1]}/social`);
+      pubId = gamePubMatch[1] ?? null;
     } else if (publishMatch) {
       const published = (await response
         .clone()
         .json()
         .catch(() => null)) as { id?: unknown } | null;
       if (typeof published?.id === "string" && /^[0-9a-f-]{36}$/.test(published.id)) {
-        targets.push(`/v1/games/feed/${published.id}`, `/v1/games/feed/${published.id}/social`);
+        pubId = published.id;
       }
     }
+    if (pubId) {
+      targets.push(`/v1/games/feed/${pubId}`, `/v1/games/feed/${pubId}/social`);
+      if (db) addCreatorTargets(await creatorIdForPublication(db, pubId).catch(() => null));
+    }
   }
-  const socialMutMatch =
-    /^\/v1\/me\/games\/([0-9a-f-]{36})\/social\/(?:like|bookmark|follow)$/.exec(pathname);
+  const socialMutMatch = /^\/v1\/me\/games\/([0-9a-f-]{36})\/social\/(like|bookmark|follow)$/.exec(
+    pathname,
+  );
   if (socialMutMatch) {
     targets.push(`/v1/games/feed/${socialMutMatch[1]}/social`);
+    if (socialMutMatch[2] === "follow") {
+      const updated = (await response
+        .clone()
+        .json()
+        .catch(() => null)) as { creator?: { id?: unknown } } | null;
+      addCreatorTargets(updated?.creator?.id);
+    }
+  }
+  if (pathname === "/v1/me/game-creator" && request.method === "PUT") {
+    const updated = (await response
+      .clone()
+      .json()
+      .catch(() => null)) as { creator?: { id?: unknown } } | null;
+    addCreatorTargets(updated?.creator?.id);
   }
 
   if (!targets.length) return;

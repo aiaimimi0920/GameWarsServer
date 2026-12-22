@@ -355,6 +355,88 @@ test("MP4 4 KiB 滑窗合并 R2 探测、存档前置校验免 D1、损坏校验
     assert.equal(likeRes.status, 200);
     assert.equal((await likeRes.json()).likeCount, 1);
     assert.equal(stats.batchCalls - socialBatchesBefore, 1);
+
+    // 公开作者页边缘缓存命中并在更新作者资料后即时失效
+    const creatorEdge = makeMemoryEdgeCache();
+    await withMockCaches(creatorEdge.cache, async () => {
+      const { ctx: cCtx, drain: cDrain } = makeExecCtx();
+      const authorToken = await f.token("user:author");
+      const cEnv = { ...f.env, PUBLIC_EDGE_CACHE_SECONDS: "60" };
+      const prof = await worker.fetch(
+        new Request("https://gamewars.test/v1/me/game-creator", {
+          method: "PUT",
+          headers: { authorization: `Bearer ${authorToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ displayName: "极速工坊", bio: "v1" }),
+        }),
+        cEnv,
+        cCtx,
+      );
+      const creatorId = (await prof.json()).creator.id;
+      const cUrl = `https://gamewars.test/v1/games/creators/${creatorId}`;
+      const c1 = await worker.fetch(new Request(cUrl), cEnv, cCtx);
+      assert.equal(c1.headers.get("X-Traffic-Cache"), "MISS");
+      assert.equal((await c1.json()).creator.displayName, "极速工坊");
+      assert.equal(await cDrain(), 0);
+
+      const c2 = await worker.fetch(new Request(cUrl), cEnv, cCtx);
+      assert.equal(c2.headers.get("X-Traffic-Cache"), "HIT");
+      assert.equal((await c2.json()).creator.displayName, "极速工坊");
+
+      await worker.fetch(
+        new Request("https://gamewars.test/v1/me/game-creator", {
+          method: "PUT",
+          headers: { authorization: `Bearer ${authorToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ displayName: "极速工坊Pro", bio: "v2" }),
+        }),
+        cEnv,
+        cCtx,
+      );
+      assert.equal(await cDrain(), 0);
+      const c3 = await worker.fetch(new Request(cUrl), cEnv, cCtx);
+      assert.equal(c3.headers.get("X-Traffic-Cache"), "MISS");
+      assert.equal((await c3.json()).creator.displayName, "极速工坊Pro");
+      assert.equal(await cDrain(), 0);
+    });
+
+    // 冷 Range 首击自动后台回填边缘块缓存，二次 Range 直接 HIT（0 新增 R2 读）
+    const rangeEdge = makeMemoryEdgeCache({ supportRange: true });
+    await withMockCaches(rangeEdge.cache, async () => {
+      let rangeR2Gets = 0;
+      const rEnv = {
+        ...f.env,
+        OBJECTS: {
+          head: (...a) => f.bucket.head(...a),
+          get: (...a) => {
+            rangeR2Gets += 1;
+            return f.bucket.get(...a);
+          },
+          put: (...a) => f.bucket.put(...a),
+          delete: (...a) => f.bucket.delete(...a),
+        },
+      };
+      const { ctx: rCtx, drain: rDrain } = makeExecCtx();
+      const pUrl = `https://gamewars.test/v1/games/play/${pub.pubId}/index.html`;
+      const firstRange = await worker.fetch(
+        new Request(pUrl, { headers: { Range: "bytes=0-4" } }),
+        rEnv,
+        rCtx,
+      );
+      assert.equal(firstRange.status, 206);
+      assert.equal(firstRange.headers.get("X-GameWars-Blob-Cache"), "MISS");
+      assert.equal(await firstRange.text(), "<!doc");
+      assert.equal(await rDrain(), 0);
+      assert.equal(rangeR2Gets, 2, "冷 Range 首击读 1 次切片 + 后台单飞回填 1 次整块");
+
+      const secondRange = await worker.fetch(
+        new Request(pUrl, { headers: { Range: "bytes=5-14" } }),
+        rEnv,
+        rCtx,
+      );
+      assert.equal(secondRange.status, 206);
+      assert.equal(secondRange.headers.get("X-GameWars-Blob-Cache"), "HIT");
+      assert.equal(await secondRange.text(), "type html>");
+      assert.equal(rangeR2Gets, 2, "热 Range 命中 POP 边缘块缓存，零 R2 读");
+    });
   } finally {
     await f.dispose();
   }

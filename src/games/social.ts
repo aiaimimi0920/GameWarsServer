@@ -13,6 +13,22 @@ const works = `FROM game_publications p
   JOIN game_versions v ON v.id = p.version_id
   JOIN game_creators c ON c.owner = g.owner`;
 
+export async function creatorIdForPublication(
+  db: D1Database,
+  publicationId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare(
+      `SELECT c.id FROM game_publications p
+       JOIN games g ON g.id = p.game_id
+       JOIN game_creators c ON c.owner = g.owner
+       WHERE p.id = ?`,
+    )
+    .bind(publicationId)
+    .first<{ id: string }>();
+  return row?.id ?? null;
+}
+
 interface Creator {
   id: string;
   displayName: string;

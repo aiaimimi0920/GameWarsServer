@@ -130,6 +130,7 @@ export async function putGameSave(
   principal: string,
   gameId: string,
   slot: string,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
   const rawIdem = request.headers.get("Idempotency-Key");
@@ -263,18 +264,23 @@ export async function putGameSave(
           .run();
 
   if (!outcome.meta.changes) {
-    await bucket.delete(objectKey).catch(() => {});
-    const latest = await db
-      .prepare("SELECT revision FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?")
-      .bind(principal, gameId, slot)
-      .first<{ revision: number }>();
+    const cleanup = bucket.delete(objectKey).catch(() => {});
+    const [latest] = await Promise.all([
+      db
+        .prepare("SELECT revision FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?")
+        .bind(principal, gameId, slot)
+        .first<{ revision: number }>(),
+      cleanup,
+    ]);
     if (body.expectedRevision === 0 && !latest)
       throw new HttpError(409, "SAVE_SLOT_LIMIT_EXCEEDED");
     return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: latest?.revision ?? 0 }, 409);
   }
 
   if (prev?.object_key && prev.object_key !== objectKey) {
-    await bucket.delete(prev.object_key).catch(() => {});
+    const oldDelete = bucket.delete(prev.object_key).catch(() => {});
+    if (ctx) ctx.waitUntil(oldDelete);
+    else await oldDelete;
   }
 
   return json({
@@ -294,6 +300,7 @@ export async function deleteGameSave(
   principal: string,
   gameId: string,
   slot: string,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
 
@@ -342,6 +349,8 @@ export async function deleteGameSave(
       .first<{ revision: number }>();
     return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: latest?.revision ?? 0 }, 409);
   }
-  await bucket.delete(prev.object_key).catch(() => {});
+  const delObject = bucket.delete(prev.object_key).catch(() => {});
+  if (ctx) ctx.waitUntil(delObject);
+  else await delObject;
   return json({ slot, deleted: true, deletedRevision: prev.revision });
 }

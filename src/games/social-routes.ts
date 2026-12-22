@@ -74,9 +74,10 @@ export async function publicGameSocialRoutes(
     const id = author[1] ?? "";
     if (!isCreatorId(id)) throw new HttpError(404, "NOT_FOUND");
     const { after, limit } = page(url);
+    const authorTtl = parseEdgeTtl(env?.PUBLIC_EDGE_CACHE_SECONDS, 60);
     return withPublicEdgeCache(
       request,
-      0,
+      authorTtl,
       () => creatorWorks(db, id, after, limit),
       ctx,
       SOCIAL_CACHE_CONTROL,

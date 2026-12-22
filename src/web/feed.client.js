@@ -1,4 +1,4 @@
-import { api, connected } from "./api.client.js";
+import { api } from "./api.client.js";
 import {
   bindFeedAuthHeader,
   bindFeedGestures,
@@ -11,6 +11,8 @@ import {
 import {
   attachGameWarsHostBridge,
   buildClipDeck,
+  createClipDeckCache,
+  createFeedRailView,
   formatBytes,
   node,
 } from "./game-bridge.client.js";
@@ -22,6 +24,12 @@ function setStatus(message, tone = "info") {
   if (!banner) return;
   banner.textContent = message;
   banner.dataset.tone = tone;
+}
+
+function btn(text, className = "", id = "") {
+  const b = Object.assign(node("button", text, className), { type: "button" });
+  if (id) b.id = id;
+  return b;
 }
 
 function bootFeed() {
@@ -38,19 +46,11 @@ function bootFeed() {
   let capsuleExpanded = false;
   let activeIframe = null;
   let renderedItem = null;
+  let renderedLoadoutKey = "";
   let pageController = null;
   let appending = false;
   const prewarm = createPrewarmScheduler(() => playing);
-  const clipDeckCache = new WeakMap();
-  const getClipDeck = (item) => {
-    let deckList = clipDeckCache.get(item);
-    if (!deckList) {
-      deckList = buildClipDeck(item);
-      clipDeckCache.set(item, deckList);
-    }
-    return deckList;
-  };
-
+  const getClipDeck = createClipDeckCache();
   const currentItem = () => items[gameIndex] || null;
   const currentClip = () => {
     const item = currentItem();
@@ -105,19 +105,13 @@ function bootFeed() {
   const loadoutBox = node("div", "", "gf-loadout-box");
   const ctaRow = node("div", "", "gf-cta-row");
   const ctaLeft = node("div", "", "toolbar");
-  const playSliceBtn = Object.assign(node("button", "▶ 秒玩此爽点", "gf-play-btn"), {
-    type: "button",
-    id: "store-game-play-slice",
-  });
-  const playFullBtn = Object.assign(node("button", "从头完整玩"), {
-    type: "button",
-    id: "store-game-play-full",
-  });
+  const playSliceBtn = btn("▶ 秒玩此爽点", "gf-play-btn", "store-game-play-slice");
+  const playFullBtn = btn("从头完整玩", "", "store-game-play-full");
   ctaLeft.append(playSliceBtn, playFullBtn);
 
   const clipStepBar = node("div", "", "toolbar");
-  const prevClipBtn = Object.assign(node("button", "← 上一段"), { type: "button" });
-  const nextClipBtn = Object.assign(node("button", "下一段 →"), { type: "button" });
+  const prevClipBtn = btn("← 上一段");
+  const nextClipBtn = btn("下一段 →");
   clipStepBar.append(prevClipBtn, nextClipBtn);
   ctaRow.append(ctaLeft, clipStepBar);
   bottomBar.append(loadoutBox, ctaRow);
@@ -127,22 +121,14 @@ function bootFeed() {
     id: "store-game-capsule",
     hidden: true,
   });
-  const capToggleBtn = Object.assign(node("button", "‹ 退回游戏流"), {
-    type: "button",
-    id: "store-game-exit",
-  });
-  const capNextBtn = Object.assign(node("button", "下一款 ↓"), { type: "button" });
-  const capFullBtn = Object.assign(node("button", "从头完整玩"), { type: "button" });
-  const capFoldBtn = Object.assign(node("button", "⋯"), { type: "button" });
+  const capToggleBtn = btn("‹ 退回游戏流", "", "store-game-exit");
+  const capNextBtn = btn("下一款 ↓");
+  const capFullBtn = btn("从头完整玩");
+  const capFoldBtn = btn("⋯");
   capsule.append(capToggleBtn, capNextBtn, capFullBtn, capFoldBtn);
   viewport.append(video, overlay, iframeHost, capsule);
 
-  const rail = node("aside", "", "gf-rail");
-  const railTop = node("div");
-  const railTitle = Object.assign(node("h2", ""), { id: "store-game-title" });
-  const railSummary = node("p", "", "muted");
-  const metaGrid = node("div", "", "gf-meta-grid");
-  const saveHint = Object.assign(node("p", "", "muted"), { id: "store-game-save-status" });
+  const railView = createFeedRailView();
   const socialCard = createSocialCard({
     status: setStatus,
     getCurrentClip: currentClip,
@@ -167,21 +153,13 @@ function bootFeed() {
       }
     },
   });
-  railTop.append(
-    node("p", "当前游戏档案", "kicker"),
-    railTitle,
-    railSummary,
-    metaGrid,
-    saveHint,
-    socialCard.element,
-  );
 
   const railNav = node("div", "", "gf-nav-cluster");
-  const prevGameBtn = Object.assign(node("button", "↑ 上一款"), { type: "button" });
-  const nextGameBtn = Object.assign(node("button", "↓ 下一款"), { type: "button" });
+  const prevGameBtn = btn("↑ 上一款");
+  const nextGameBtn = btn("↓ 下一款");
   railNav.append(prevGameBtn, nextGameBtn);
-  rail.append(railTop, railNav);
-  deck.append(viewport, rail);
+  railView.mount(socialCard.element, railNav);
+  deck.append(viewport, railView.rail);
   if (root) root.append(feedHeader.element, emptyBox, deck);
 
   const bridge = attachGameWarsHostBridge({
@@ -209,7 +187,7 @@ function bootFeed() {
       if (item) setStatus(`《${item.title}》首帧已就绪（0 黑屏切换）。`, "success");
     },
     onSaveSynced(slot, rev) {
-      saveHint.textContent = `云存档槽「${slot}」已同步（rev ${rev}）。`;
+      railView.saveHint.textContent = `云存档槽「${slot}」已同步（rev ${rev}）。`;
     },
   });
 
@@ -232,6 +210,8 @@ function bootFeed() {
     const item = currentItem();
     if (!item) {
       renderedItem = null;
+      renderedLoadoutKey = "";
+      railView.reset();
       socialCard.invalidate();
       destroyActiveGame();
       prewarm.stop();
@@ -272,10 +252,14 @@ function bootFeed() {
       pill.setAttribute("aria-pressed", String(idx === clipIndex));
     }
 
-    loadoutBox.replaceChildren(
-      node("span", clip.kind === "overview" ? "首推爽点直达" : "进入即得", "gf-loadout-kicker"),
-    );
-    for (const tag of clip.loadoutTags) loadoutBox.append(node("span", tag, "gf-loadout-tag"));
+    const loadoutKey = `${clip.kind}:${clip.loadoutTags.join("\0")}`;
+    if (loadoutKey !== renderedLoadoutKey) {
+      renderedLoadoutKey = loadoutKey;
+      loadoutBox.replaceChildren(
+        node("span", clip.kind === "overview" ? "首推爽点直达" : "进入即得", "gf-loadout-kicker"),
+      );
+      for (const tag of clip.loadoutTags) loadoutBox.append(node("span", tag, "gf-loadout-tag"));
+    }
 
     playSliceBtn.textContent =
       clip.kind === "overview"
@@ -286,22 +270,7 @@ function bootFeed() {
     prevGameBtn.disabled = gameIndex === 0;
     nextGameBtn.disabled = gameIndex + 1 >= items.length && !nextAfter;
 
-    railTitle.textContent = item.title;
-    railSummary.textContent = item.summary || "支持爽点切片秒开与跨端云存档。";
-    metaGrid.replaceChildren();
-    for (const [k, v] of [
-      ["版本", item.label || "v1"],
-      ["画幅", item.orientation === "portrait" ? "竖屏 9:16" : "横屏 16:9"],
-      ["首跳预热", formatBytes(clip.preloadBytes)],
-      ["整包体量", formatBytes(item.totalBytes || 0)],
-    ]) {
-      const cell = node("div", "", "gf-meta-cell");
-      cell.append(node("span", k, "muted"), node("strong", v));
-      metaGrid.append(cell);
-    }
-    saveHint.textContent = connected()
-      ? "云存档已就绪：游戏内保存将永久同步至当前账号。"
-      : "访客试玩模式：当前页内存暂存进度，登录后跨五端永久云同步。";
+    railView.paint(item, clip);
     void socialCard.syncPublication(item.publicationId);
 
     if (!playing) {
@@ -507,9 +476,16 @@ function bootFeed() {
 
   return {
     loadFeed,
+    syncAuthState() {
+      const item = currentItem();
+      if (!item) return;
+      railView.syncSaveHint();
+      void socialCard.syncPublication(item.publicationId);
+    },
     resetIdentity() {
       bridge.clearSaves();
       socialCard.invalidate();
+      railView.reset(true);
       paintCurrentCard();
     },
   };
@@ -517,12 +493,14 @@ function bootFeed() {
 
 async function initAuthAndBoot() {
   const feed = bootFeed();
-  await bindFeedAuthHeader({
+  // 首屏认证会话与公开信息流并行启动：不再把 /v1/games/feed 串行卡在 /auth/session 之后。
+  const authReady = bindFeedAuthHeader({
     el,
     setStatus,
     onLogout: () => feed.resetIdentity(),
   });
-  await feed.loadFeed();
+  await Promise.all([feed.loadFeed(), authReady]);
+  feed.syncAuthState();
 }
 
 void initAuthAndBoot();

@@ -17,7 +17,7 @@ export interface Receipt {
 }
 
 const MUTATION_ENCODER = new TextEncoder();
-const FILE_INSERT_CHUNK_SIZE = 7;
+const FILE_INSERT_CHUNK_SIZE = 24;
 
 export function validateIdempotencyKey(key: string): void {
   if (!/^[A-Za-z0-9._:-]{8,128}$/.test(key)) {

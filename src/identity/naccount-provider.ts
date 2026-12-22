@@ -115,9 +115,14 @@ export async function validateNAccountLogin(
   accessToken: string,
 ) {
   const { issuer, clientId } = naccountConfig(env);
-  const id = await verifyToken(issuer, idToken, { audience: clientId });
-  if (id.azp !== undefined && id.azp !== clientId) throw new HttpError(401, "UNAUTHENTICATED");
-  return validateNAccountToken(env, accessToken, clientId, id.sub);
+  const [id, access] = await Promise.all([
+    verifyToken(issuer, idToken, { audience: clientId }),
+    validateNAccountToken(env, accessToken, clientId),
+  ]);
+  if ((id.azp !== undefined && id.azp !== clientId) || id.sub !== access.principal) {
+    throw new HttpError(401, "UNAUTHENTICATED");
+  }
+  return access;
 }
 
 export async function validateNAccountToken(
@@ -126,6 +131,7 @@ export async function validateNAccountToken(
   clientId: string | readonly string[],
   expectedPrincipal?: string,
 ) {
+  if (!token || token.length > 8192) throw new HttpError(401, "UNAUTHENTICATED");
   const { issuer } = naccountConfig(env);
   const p = await verifyToken(issuer, token, { requiredClaims: ["azp", "tokenType", "scope"] });
   if (

@@ -48,6 +48,86 @@ export async function sha256Hex(buffer) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export function createClipDeckCache() {
+  const cache = new WeakMap();
+  return (item) => {
+    let deckList = cache.get(item);
+    if (!deckList) {
+      deckList = buildClipDeck(item);
+      cache.set(item, deckList);
+    }
+    return deckList;
+  };
+}
+
+export function createFeedRailView() {
+  const rail = node("aside", "", "gf-rail");
+  const railTop = node("div");
+  const railTitle = Object.assign(node("h2", ""), { id: "store-game-title" });
+  const railSummary = node("p", "", "muted");
+  const metaGrid = node("div", "", "gf-meta-grid");
+  const metaValues = [];
+  for (const label of ["版本", "画幅", "首跳预热", "整包体量"]) {
+    const cell = node("div", "", "gf-meta-cell");
+    const value = node("strong", "");
+    cell.append(node("span", label, "muted"), value);
+    metaGrid.append(cell);
+    metaValues.push(value);
+  }
+  const saveHint = Object.assign(node("p", "", "muted"), { id: "store-game-save-status" });
+  let renderedItem = null;
+  let renderedPreload = -1;
+  let renderedConnected = null;
+
+  function syncSaveHint() {
+    const isConnected = connected();
+    if (renderedConnected === isConnected) return;
+    renderedConnected = isConnected;
+    saveHint.textContent = isConnected
+      ? "云存档已就绪：游戏内保存将永久同步至当前账号。"
+      : "访客试玩模式：当前页内存暂存进度，登录后跨五端永久云同步。";
+  }
+
+  return {
+    rail,
+    railTop,
+    saveHint,
+    mount(socialElement, navElement) {
+      railTop.append(
+        node("p", "当前游戏档案", "kicker"),
+        railTitle,
+        railSummary,
+        metaGrid,
+        saveHint,
+        socialElement,
+      );
+      rail.append(railTop, navElement);
+    },
+    paint(item, clip) {
+      if (renderedItem !== item) {
+        renderedItem = item;
+        renderedPreload = clip.preloadBytes;
+        railTitle.textContent = item.title;
+        railSummary.textContent = item.summary || "支持爽点切片秒开与跨端云存档。";
+        metaValues[0].textContent = item.label || "v1";
+        metaValues[1].textContent = item.orientation === "portrait" ? "竖屏 9:16" : "横屏 16:9";
+        metaValues[2].textContent = formatBytes(clip.preloadBytes);
+        metaValues[3].textContent = formatBytes(item.totalBytes || 0);
+      } else if (renderedPreload !== clip.preloadBytes) {
+        renderedPreload = clip.preloadBytes;
+        metaValues[2].textContent = formatBytes(clip.preloadBytes);
+      }
+      syncSaveHint();
+    },
+    syncSaveHint,
+    reset(clearAuth = false) {
+      renderedItem = null;
+      renderedPreload = -1;
+      if (clearAuth) renderedConnected = null;
+    },
+  };
+}
+
 export function buildClipDeck(item) {
   const clips = [];
   if (item.overviewClip) {

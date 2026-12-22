@@ -12,25 +12,38 @@ const paths = {
 
 type Endpoints = Record<keyof typeof paths, string>;
 let cached: { issuer: string; until: number; endpoints: Endpoints } | undefined;
+let inflight: { issuer: string; promise: Promise<Endpoints> } | undefined;
 
 export async function naccountEndpoints(issuer: string) {
   if (cached?.issuer === issuer && cached.until > Date.now()) return cached.endpoints;
-  const document = await providerJson(`${issuer}/.well-known/openid-configuration`, {}, 3000);
-  for (const [field, expected] of [
-    ["code_challenge_methods_supported", "S256"],
-    ["token_endpoint_auth_methods_supported", "none"],
-    ["id_token_signing_alg_values_supported", "RS256"],
-  ] as const) {
-    const values = document[field];
-    if (!Array.isArray(values) || !values.includes(expected))
-      throw new HttpError(503, "NACCOUNT_DISCOVERY_INVALID");
+  if (inflight?.issuer === issuer) return inflight.promise;
+  const current = {
+    issuer,
+    promise: (async () => {
+      const document = await providerJson(`${issuer}/.well-known/openid-configuration`, {}, 3000);
+      for (const [field, expected] of [
+        ["code_challenge_methods_supported", "S256"],
+        ["token_endpoint_auth_methods_supported", "none"],
+        ["id_token_signing_alg_values_supported", "RS256"],
+      ] as const) {
+        const values = document[field];
+        if (!Array.isArray(values) || !values.includes(expected))
+          throw new HttpError(503, "NACCOUNT_DISCOVERY_INVALID");
+      }
+      if (
+        document.issuer !== issuer ||
+        Object.entries(paths).some(([field, route]) => document[field] !== `${issuer}${route}`)
+      )
+        throw new HttpError(503, "NACCOUNT_DISCOVERY_INVALID");
+      const endpoints = document as Endpoints;
+      cached = { issuer, endpoints, until: Date.now() + 300000 };
+      return endpoints;
+    })(),
+  };
+  inflight = current;
+  try {
+    return await current.promise;
+  } finally {
+    if (inflight === current) inflight = undefined;
   }
-  if (
-    document.issuer !== issuer ||
-    Object.entries(paths).some(([field, route]) => document[field] !== `${issuer}${route}`)
-  )
-    throw new HttpError(503, "NACCOUNT_DISCOVERY_INVALID");
-  const endpoints = document as Endpoints;
-  cached = { issuer, endpoints, until: Date.now() + 300000 };
-  return endpoints;
 }

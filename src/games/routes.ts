@@ -78,6 +78,7 @@ export async function authenticatedGameRoutes(
   request: Request,
   env: GameEnv,
   principal: string,
+  ctx?: ExecutionContext,
 ): Promise<Response | null> {
   const url = new URL(request.url);
   const { pathname } = url;
@@ -100,10 +101,10 @@ export async function authenticatedGameRoutes(
     if (!uuid.test(gameId)) throw new HttpError(404, "NOT_FOUND");
     if (method === "GET") return getGameSave(env.DB, env.OBJECTS, principal, gameId, slot);
     if (method === "PUT") {
-      return putGameSave(request, env.DB, env.OBJECTS, principal, gameId, slot);
+      return putGameSave(request, env.DB, env.OBJECTS, principal, gameId, slot, ctx);
     }
     if (method === "DELETE") {
-      return deleteGameSave(request, env.DB, env.OBJECTS, principal, gameId, slot);
+      return deleteGameSave(request, env.DB, env.OBJECTS, principal, gameId, slot, ctx);
     }
   }
 

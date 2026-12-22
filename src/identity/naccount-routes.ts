@@ -137,29 +137,40 @@ async function callback(request: Request, env: NAccountEnv) {
       throw new HttpError(401, "UNAUTHENTICATED");
     const identity = await validateNAccountLogin(env, result.id_token, result.access_token);
     const session = randomSecret();
-    const hashedSession = await sessionHash(env, session);
-    const csrf = await hash(`csrf:${session}`);
-    const created = await env.DB.batch([
+    const previous = cookie(request, sessionCookie);
+    const [hashedSession, csrf, prevHash] = await Promise.all([
+      sessionHash(env, session),
+      hash(`csrf:${session}`),
+      previous ? sessionHash(env, previous) : null,
+    ]);
+    const [sealedToken, csrfHash] = await Promise.all([
+      seal(env, result.access_token, authContext(env, `session:${hashedSession}`)),
+      hash(csrf),
+    ]);
+    const batchOps: D1PreparedStatement[] = [
       env.DB.prepare(
         "INSERT INTO auth_sessions(session_hash,principal,access_token,csrf_hash,browser_hash,expires_at) SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM auth_transactions WHERE state_hash = ? AND consumed = 1 AND expires_at > ?)",
       ).bind(
         hashedSession,
         identity.principal,
-        await seal(env, result.access_token, authContext(env, `session:${hashedSession}`)),
-        await hash(csrf),
+        sealedToken,
+        csrfHash,
         browserHash,
         identity.expiresAt,
         stateHash,
         Date.now(),
       ),
       env.DB.prepare("DELETE FROM auth_transactions WHERE browser_hash = ?").bind(browserHash),
-    ]);
+    ];
+    if (prevHash) {
+      batchOps.push(
+        env.DB.prepare(
+          "DELETE FROM auth_sessions WHERE session_hash = ? AND EXISTS(SELECT 1 FROM auth_sessions WHERE session_hash = ?)",
+        ).bind(prevHash, hashedSession),
+      );
+    }
+    const created = await env.DB.batch(batchOps);
     if (created[0]?.meta.changes !== 1) throw new HttpError(400, "AUTH_CALLBACK_CANCELLED");
-    const previous = cookie(request, sessionCookie);
-    if (previous)
-      await env.DB.prepare("DELETE FROM auth_sessions WHERE session_hash = ?")
-        .bind(await sessionHash(env, previous))
-        .run();
     return redirect(
       loginFlow.destination === "workspace" ? `${config.origin}/workspace` : config.origin,
       [
@@ -184,26 +195,31 @@ async function logout(request: Request, env: NAccountEnv) {
   const session = await sessionRecord(request, env);
   await csrfCheck(request, env, session);
   const currentSession = cookie(request, sessionCookie);
-  const sessionDerivedHash = currentSession
-    ? await hash(await hash(`login-browser:${currentSession}`))
-    : session.browser_hash;
   const rawFlow = cookie(request, flowCookie);
-  const flowHash = rawFlow ? await hash(rawFlow) : sessionDerivedHash;
   const logoutBrowser = randomSecret();
   const state = randomSecret();
+  const [sessionDerivedHash, flowHash, logoutStateHash, logoutBrowserHash] = await Promise.all([
+    currentSession
+      ? hash(`login-browser:${currentSession}`).then((h) => hash(h))
+      : Promise.resolve(session.browser_hash),
+    rawFlow ? hash(rawFlow) : Promise.resolve<string | null>(null),
+    hash(state),
+    hash(logoutBrowser),
+  ]);
+  const effectiveFlowHash = flowHash ?? sessionDerivedHash;
   const [, , pending] = await env.DB.batch([
     env.DB.prepare("DELETE FROM auth_transactions WHERE browser_hash IN (?, ?, ?)").bind(
       session.browser_hash,
       sessionDerivedHash,
-      flowHash,
+      effectiveFlowHash,
     ),
     env.DB.prepare(
       "DELETE FROM auth_sessions WHERE session_hash = ? OR browser_hash IN (?, ?, ?)",
-    ).bind(session.session_hash, session.browser_hash, sessionDerivedHash, flowHash),
+    ).bind(session.session_hash, session.browser_hash, sessionDerivedHash, effectiveFlowHash),
     env.DB.prepare(`INSERT INTO auth_transactions(state_hash,browser_hash,verifier,expires_at)
     SELECT ?,?,?,? WHERE (SELECT count(*) FROM auth_transactions) < 1000`).bind(
-      await hash(state),
-      await hash(logoutBrowser),
+      logoutStateHash,
+      logoutBrowserHash,
       authContext(env, "logout"),
       Date.now() + 300000,
     ),

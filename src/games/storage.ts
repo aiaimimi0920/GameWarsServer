@@ -8,6 +8,7 @@ import { sha256HexFromBytes } from "./saves";
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const MAX_EDGE_CACHED_BLOB_BYTES = 16 * 1024 * 1024;
 let pendingCacheBytes = 0;
+const warmingBlobs = new Set<string>();
 const SHARED_ENCODER = new TextEncoder();
 
 function exactInput(size: number): TransformStream<Uint8Array, Uint8Array> {
@@ -252,6 +253,7 @@ async function respondWithGameBlob(
   const blobCacheKey = edgeCache
     ? new Request(`https://edge-blob.gamewars.internal/${file.sha256}`, { method: "GET" })
     : null;
+  let edgeBlobIgnoredRange = false;
 
   if (edgeCache && blobCacheKey) {
     const contentRange = range
@@ -281,6 +283,7 @@ async function respondWithGameBlob(
         },
       });
     }
+    if (hit) edgeBlobIgnoredRange = true;
     await hit?.body?.cancel();
   }
 
@@ -288,19 +291,64 @@ async function respondWithGameBlob(
     const head = await bucket.head(r2Key);
     if (!head) throw new HttpError(404, "NOT_FOUND");
     return new Response(null, {
-      status: 200,
-      headers: { ...baseHeaders, "Content-Length": String(file.size) },
+      status: range ? 206 : 200,
+      headers: {
+        ...baseHeaders,
+        "Content-Length": String(range?.length ?? file.size),
+        ...(range
+          ? {
+              "Content-Range": `bytes ${range.offset}-${range.offset + range.length - 1}/${file.size}`,
+            }
+          : {}),
+      },
     });
   }
   const object = await bucket.get(r2Key, range ? { range } : undefined);
   if (!object) throw new HttpError(404, "NOT_FOUND");
   if (range) {
+    // 针对 MP4 短片等冷 Range 首击，在不阻塞当前 206 响应的前提下后台单飞回填 POP 边缘块缓存，
+    // 使后续切片与所有用户的 Range 请求直接命中边缘缓存（0 次 R2 读）。
+    if (
+      edgeCache &&
+      blobCacheKey &&
+      ctx &&
+      !edgeBlobIgnoredRange &&
+      !warmingBlobs.has(file.sha256) &&
+      pendingCacheBytes + file.size <= MAX_EDGE_CACHED_BLOB_BYTES
+    ) {
+      warmingBlobs.add(file.sha256);
+      pendingCacheBytes += file.size;
+      const warmJob = bucket
+        .get(r2Key)
+        .then((full) =>
+          full
+            ? edgeCache.put(
+                blobCacheKey,
+                new Response(full.body, {
+                  status: 200,
+                  headers: {
+                    "Content-Type": contentType,
+                    "Content-Length": String(file.size),
+                    "Cache-Control": "public, max-age=31536000, immutable",
+                  },
+                }),
+              )
+            : undefined,
+        )
+        .catch(() => {})
+        .finally(() => {
+          warmingBlobs.delete(file.sha256);
+          pendingCacheBytes -= file.size;
+        });
+      ctx.waitUntil(warmJob);
+    }
     return new Response(object.body, {
       status: 206,
       headers: {
         ...baseHeaders,
         "Content-Length": String(range.length),
         "Content-Range": `bytes ${range.offset}-${range.offset + range.length - 1}/${file.size}`,
+        ...(edgeCache ? { "X-GameWars-Blob-Cache": "MISS" } : {}),
       },
     });
   }
@@ -309,9 +357,11 @@ async function respondWithGameBlob(
     edgeCache &&
     blobCacheKey &&
     ctx &&
+    !warmingBlobs.has(file.sha256) &&
     pendingCacheBytes + file.size <= MAX_EDGE_CACHED_BLOB_BYTES
   ) {
     const [clientBody, cacheBody] = object.body.tee();
+    warmingBlobs.add(file.sha256);
     pendingCacheBytes += file.size;
     const putJob = edgeCache
       .put(
@@ -327,6 +377,7 @@ async function respondWithGameBlob(
       )
       .catch(() => {})
       .finally(() => {
+        warmingBlobs.delete(file.sha256);
         pendingCacheBytes -= file.size;
       });
     ctx.waitUntil(putJob);

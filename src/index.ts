@@ -31,7 +31,7 @@ export default {
     let response: Response;
     try {
       response = await route(request, env, ctx);
-      await maybePurgePublicEdgeCache(request, response, ctx);
+      await maybePurgePublicEdgeCache(request, response, ctx, env.DB);
     } catch (error) {
       if (error instanceof RateLimitError) {
         response = json({ error: error.code }, error.status);
@@ -80,7 +80,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext): Promis
 
   const privateSocial = await privateGameSocialRoutes(request, env.DB, principal);
   if (privateSocial) return privateSocial;
-  const gameResponse = await authenticatedGameRoutes(request, env, principal);
+  const gameResponse = await authenticatedGameRoutes(request, env, principal, ctx);
   if (gameResponse) return gameResponse;
 
   throw new HttpError(404, "NOT_FOUND");

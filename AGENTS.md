@@ -14,3 +14,9 @@
 - 每次改动后运行 `pnpm check`、`pnpm typecheck`、`pnpm sizecheck`、`pnpm test`、`python tests/sba_contract_checks.py` 与 `git diff --check`。
 - 测试与构建临时产物输出至仓库外的 `linshi` 临时目录，不混入工作树或提交历史。
 - 未获明确授权，不擅自修改生产凭据、清空数据库或覆盖外部账号配置；未知部署回执（`unknown`）先对账现场状态，禁止自动重放。
+
+
+## 本地开发提速
+
+- 以内置 Web、Worker 路由、D1/R2 存储、账号契约或 SpringBok 编排为边界，批量完成同一功能切片及其测试。开发内循环先跑受影响的 Node 测试及必要 `pnpm typecheck`；复用已有 pnpm 依赖与本地测试缓存，不无理由重新安装、构建静态站点或重复本地数据库迁移。
+- 每个完整改动切片收口时一次完成上列全部强制门禁（`pnpm check/typecheck/sizecheck/test`、SBA 合同、Git diff），不能拿聚焦测试替代。未获授权不得部署、调用生产、重放未知回执或跳过 D1/R2 保护；仅用独立本地隔离预览验证开发行为。
