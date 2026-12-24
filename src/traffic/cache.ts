@@ -72,9 +72,20 @@ export function notModified(headers: HeadersInit): Response {
   return new Response(null, { status: 304, headers: filtered });
 }
 
-interface PublicJson {
-  bytes: Uint8Array;
-  etag: string;
+// 只允许由完整正文一起生成字节和强标签；请求头、缓存策略和流始终按请求构建。
+export class PublicJsonBody {
+  private constructor(
+    readonly bytes: Uint8Array,
+    readonly etag: string,
+  ) {}
+
+  static async encode(value: unknown) {
+    const bytes = SHARED_TEXT_ENCODER.encode(JSON.stringify(value));
+    return new PublicJsonBody(bytes, await etagOf(bytes));
+  }
+}
+
+interface PublicJson extends PublicJsonBody {
   cacheControl: string;
 }
 
@@ -91,8 +102,9 @@ async function encodePublicJson(
   load: () => Promise<unknown>,
   cacheControl: string,
 ): Promise<PublicJson> {
-  const bytes = SHARED_TEXT_ENCODER.encode(JSON.stringify(await load()));
-  return { bytes, etag: await etagOf(bytes), cacheControl };
+  const value = await load();
+  const body = value instanceof PublicJsonBody ? value : await PublicJsonBody.encode(value);
+  return { bytes: body.bytes, etag: body.etag, cacheControl };
 }
 
 function publicHeaders(data: PublicJson) {
@@ -215,8 +227,14 @@ export async function maybePurgePublicEdgeCache(
       "/v1/games/feed?limit=1",
       "/v1/games/feed?limit=10",
       "/v1/games/feed?limit=20",
+      "/v1/games/feed?limit=20&orientation=landscape",
+      "/v1/games/feed?limit=20&orientation=portrait",
+      "/v1/games/feed?limit=20&orientation=adaptive",
       "/v1/games/feed?limit=10&orientation=landscape",
       "/v1/games/feed?limit=10&orientation=portrait",
+      "/v1/games/feed?limit=10&view=cards",
+      "/v1/games/feed?limit=10&view=cards&orientation=landscape",
+      "/v1/games/feed?limit=10&view=cards&orientation=portrait",
     );
     let pubId: string | null = null;
     if (gamePubMatch) {

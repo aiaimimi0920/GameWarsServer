@@ -479,8 +479,8 @@ export function createPrewarmScheduler(isPlaying) {
       const base = `/v1/games/play/${item.publicationId}`;
       const queue = [
         item.entryUrl,
-        ...(item.bootFiles || []).map((p) => `${base}/${p}`),
         ...(clip.presetUrl ? [clip.presetUrl] : []),
+        ...(item.bootFiles || []).map((p) => `${base}/${p}`),
         ...(clip.preloadFiles || []).map((p) => `${base}/${p}`),
       ];
       if (nextItem?.entryUrl) queue.push(nextItem.entryUrl);

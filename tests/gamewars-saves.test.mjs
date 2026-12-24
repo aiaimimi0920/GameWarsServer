@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fixture } from "./fixture.mjs";
+import { wrapDb } from "./perf-harness.mjs";
 import { hostWorker } from "./worker-fixture.mjs";
 
 test("跨五端 CAS 云存档读写、冲突拦截与并发写保护唯一赢家 R2 对象", {
@@ -28,8 +29,10 @@ test("跨五端 CAS 云存档读写、冲突拦截与并发写保护唯一赢家
     const keys = [];
     const { promise, resolve } = Promise.withResolvers();
     const timer = setTimeout(resolve, 3000);
+    const { db, stats } = wrapDb(f.db);
     const env = {
       ...f.env,
+      DB: db,
       OBJECTS: {
         async put(key, bytes, options) {
           const result = await f.bucket.put(key, bytes, options);
@@ -62,6 +65,11 @@ test("跨五端 CAS 云存档读写、冲突拦截与并发写保护唯一赢家
     }
 
     assert.equal(new Set(keys).size, 2);
+    const reads = stats.prepareSql.filter(
+      (sql) => /^SELECT/i.test(sql) && /FROM games |FROM game_saves/i.test(sql),
+    );
+    assert.equal(reads.filter((sql) => /LEFT JOIN game_saves/i.test(sql)).length, 2);
+    assert.equal(reads.length, 3, "两次写入各一次预检，冲突方才回读当前版本");
     assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
     const winner = responses.findIndex((r) => r.status === 200);
     const ack = await responses[winner].json();
@@ -132,6 +140,18 @@ test("跨五端 CAS 云存档读写、冲突拦截与并发写保护唯一赢家
     const repeatDel = await f.request("DELETE", savePath);
     assert.equal(repeatDel.status, 200);
     assert.equal(repeatDel.body.deleted, false);
+
+    const absent = await f.request(
+      "PUT",
+      "/v1/me/games/00000000-0000-4000-8000-000000000001/saves/checkpoint",
+      {
+        expectedRevision: 0,
+        clientPlatform: "web",
+        data: { score: 1 },
+      },
+    );
+    assert.equal(absent.status, 404);
+    assert.equal((await f.bucket.list({ prefix: "game-saves/" })).objects.length, 0);
   } finally {
     await f.dispose();
   }

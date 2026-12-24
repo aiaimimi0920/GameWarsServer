@@ -12,7 +12,7 @@
 
 对外游戏 HTML/SVG 均下发 `Content-Security-Policy: sandbox allow-scripts; ...` 及 `X-GameWars-Content-Sha256`。Web 宿主使用无 `allow-same-origin` 的 `<iframe sandbox="allow-scripts">`，游戏内 `gamewars-sdk.js` 在首帧握手时转交 `MessageChannel` 专属端口并绑定单局 `sessionId`：
 
-- `gamewars:sdk-hello` → 宿主认领专属 `MessagePort` 并回复 `gamewars:init`（携带 `sessionId`、`mode`、`sliceId`、`preset` 与 `initialSave`）及当前页面 `gamewars:lifecycle`（`pause` / `resume`）
+- `gamewars:sdk-hello` → 宿主认领专属 `MessagePort` 并回复 `gamewars:init`（携带 `sessionId`、`mode`、`sliceId`、`preset` 与 `initialSave`）及当前页面 `gamewars:lifecycle`（`pause` / `resume`）。仅在当前身份成功读取云端 `progress` 后，Web 宿主附带 `initialSaveSlot: "progress"`；此时即使 `initialSave: null` 也无需重复自动读该槽。旧宿主、访客、审核、请求失败或其他槽位仍按原逻辑恢复；手动读取始终重新请求。
 - `gamewars:ready` → 宿主冻结后台预热并零黑屏切换至交互画布
 - `gamewars:save` / `gamewars:save:ack` → 代理写入 `/v1/me/games/:gameId/saves/:slot`
 - `gamewars:load` / `gamewars:load:ack` → 代理读取 `/v1/me/games/:gameId/saves/:slot`
@@ -25,7 +25,7 @@
 | --- | --- | --- |
 | `GET /healthz` | 公开 | 存活探针与固定 `sourceSha` / `version` |
 | `GET /readyz` / `GET /readyz/games` | 公开 | 只读探测身份配置、15 张 D1 表与私有 R2 存储就绪状态 |
-| `GET /v1/games/feed` | 公开（边缘 SWR + `ETag` `304`） | 分片秒玩信息流（含可信版本 `files` 摘要清单，支持 `limit`、`after`、`orientation`、`q`） |
+| `GET /v1/games/feed` | 公开（边缘 SWR + `ETag` `304`） | 分片秒玩信息流，支持 `limit`、`after`、`orientation`、`q`。默认含原生 VFS 所需的可信 `files` 摘要；Web 可选 `view=cards`，仅省略 `files`，保留入口、爽点预设与预热依赖。原生条件刷新可协商下述增量清单。 |
 | `GET \| HEAD /v1/games/feed/:pubId` | 公开（边缘 SWR + `ETag` `304`） | 单款已上架作品详情（含 `files` 摘要清单，供精准分享直达） |
 | `GET \| HEAD /v1/games/play/:pubId/*path` | 公开（实时核验上架） | 流式返回游戏分块（`Range` `206` / `ETag` `304`；缺子文件返回 `404 GAME_FILE_NOT_FOUND`，已下架返回 `410 PUBLICATION_UNLISTED`） |
 | `GET \| HEAD /v1/games/preview/:ticket/*path` | 10 分钟能力票据 | 审核员/创作者隔离沙箱实测流（`private, no-store`） |
@@ -47,7 +47,17 @@
 | `GET /v1/me/games/:pubId/social` | NAccount | 读取作品社交计数（含 `followerCount`）及本人喜欢/收藏/关注状态 |
 | `PUT /v1/me/games/:pubId/social/:kind` | NAccount | 幂等切换 `like` / `bookmark` / `follow` |
 | `GET \| PUT /v1/me/game-creator` | NAccount | 读取或更新本人公开创作者昵称与简介 |
-| `GET /v1/me/game-social?kind=...` | NAccount | 分页读取我的喜欢、收藏或关注作者作品 |
+| `GET /v1/me/game-social?kind=...` | NAccount | 分页读取我的喜欢、收藏或关注作者作品。默认返回摘要；`view=cards` 在同一次私有查询中返回与公开流同结构的可播放卡片，不进入公共缓存。 |
+
+### 原生文件清单增量刷新
+
+首次加载仍使用默认完整页。持有同源同筛选条件的完整页标签时，原生 GET 可与 `If-None-Match` 一起发送 `X-GameWars-Known-Manifests`：最多 20 个 `publicationId:versionId`（小写 UUID v4，以英文逗号连接，无空格，不重复发布 ID）。该头不能搭配 `view=cards` 或 HEAD，不含账号、文件名或存档。旧服务忽略协商头并返回完整页时按原逻辑处理。
+
+- 完整页未变仍返回 `304`。变化时返回完整卡片顺序及 `nextAfter`；只有发布 ID 与不可变版本 ID 都匹配的记录可用 `filesUnchanged: true` 代替 `files`。其余记录携带完整文件表。换文件必须创建新版本，不得原地修改已发布版本的文件表。
+- 增量响应为 `private, no-store`，`X-GameWars-Feed-ETag` 是重建后完整页的标签，供下次 `If-None-Match` 使用，不作为增量正文的强 `ETag`。共享边缘缓存、单飞与发布失效仍只使用完整页。
+- 原生公开首屏（`limit=20`、无搜索词和游标、非卡片视图）回源时，Worker 可按 D1 绑定复用最近一页每款 8–512 个文件的完整清单。每次仍以同一条查询检查当前上架条件、排序和切片；仅发布 ID、版本 ID、文件数和总字节都匹配时跳过文件聚合。此优化不依赖客户端声明，冷启动或快照未命中时照常读取，完整页标签仍由完整正文计算。
+- 同一 Worker 实例内，每个 D1 绑定最多保留一页不超过 2 MiB 的完整编码正文及对应强标签。回源后必须确认游标、顺序、全部卡片字段和清单一致才复用编码；边缘增量响应只在强标签一致时复用已解析对象，标签不同则读取边缘实际返回的正文。两条路径都不缓存客户端专属增量结果。
+- 客户端仅声明已完整校验且至少 8 个文件的远端清单。收到复用标记须核对本次声明、版本、文件数和当前授权，整页核验成功后再提交。来源或游戏会话已切换、清单失效或被撤销时丢弃过期结果。
 
 ## 4. SpringBok 部署与保数据升级
 

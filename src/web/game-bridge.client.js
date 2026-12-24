@@ -1,4 +1,4 @@
-import { api, connected } from "./api.client.js";
+import { api, connected, identityGeneration } from "./api.client.js";
 
 export const GAMEWARS_BRIDGE_PROTOCOL = "gamewars-bridge-v1";
 
@@ -131,10 +131,11 @@ export function createFeedRailView() {
 export function buildClipDeck(item) {
   const clips = [];
   if (item.overviewClip) {
-    const primary = item.climaxSlices[0] || {};
+    const primary =
+      item.climaxSlices.find((s) => s.id === item.defaultSliceId) || item.climaxSlices[0] || {};
     clips.push({
       kind: "overview",
-      sliceId: item.defaultSliceId || primary.id || "",
+      sliceId: primary.id || "",
       title: item.overviewClip.title,
       clipUrl: item.overviewClip.clipUrl,
       durationMs: item.overviewClip.durationMs,
@@ -181,6 +182,42 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
   let boundSessionId = "";
   let boundPort = null;
   let boundBootstrapped = false;
+  let pendingLaunch = null;
+
+  function cancelLaunch() {
+    pendingLaunch?.controller.abort();
+    pendingLaunch = null;
+  }
+
+  // 仅在点击后启动；私有结果不可跨 iframe、作品、权限或登录代际复用。
+  function prepareLaunch(active = getSession()) {
+    if (!active?.iframe) return null;
+    const { iframe, gameId, allowCloudSave } = active;
+    const url = active.mode === "slice" ? active.presetUrl : null;
+    const identity = identityGeneration();
+    if (
+      pendingLaunch?.iframe === iframe &&
+      pendingLaunch.url === url &&
+      pendingLaunch.gameId === gameId &&
+      pendingLaunch.identity === identity &&
+      pendingLaunch.allowCloudSave === allowCloudSave
+    )
+      return pendingLaunch;
+    cancelLaunch();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const preset = url
+      ? fetch(url, { credentials: "omit", signal })
+          .then((res) => (res.ok ? res.json() : null))
+          .catch(() => null)
+      : null;
+    const save =
+      allowCloudSave && gameId && connected()
+        ? api(`/v1/me/games/${gameId}/saves/progress`, { signal }).catch(() => null)
+        : null;
+    pendingLaunch = { iframe, url, identity, gameId, allowCloudSave, controller, preset, save };
+    return pendingLaunch;
+  }
 
   function closeBoundPort() {
     if (boundPort) {
@@ -214,30 +251,33 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
 
   async function dispatchBridgeMessage(active, sessionId, data) {
     if (!data || typeof data !== "object" || data.protocol !== GAMEWARS_BRIDGE_PROTOCOL) return;
-    const { gameId, mode, sliceId, title, loadoutTags, presetPath, presetUrl, allowCloudSave } =
-      active;
+    const { gameId, mode, sliceId, title, loadoutTags, presetPath, allowCloudSave } = active;
     const reply = (payload) => sendToGame(active, sessionId, payload);
 
     if (data.type === "gamewars:sdk-hello") {
-      const presetTask =
-        mode === "slice" && presetUrl
-          ? fetch(presetUrl, { credentials: "omit" })
-              .then((res) => (res.ok ? res.json() : null))
-              .catch(() => null)
-          : Promise.resolve(null);
-      const saveTask =
-        allowCloudSave && gameId
-          ? connected()
-            ? api(`/v1/me/games/${gameId}/saves/progress`)
-                .then((saved) => {
-                  saveRevisions.set(`${gameId}:progress`, saved.revision || 0);
-                  return saved.data;
-                })
-                .catch(() => null)
-            : Promise.resolve(guestSaves.get(`${gameId}:progress`)?.data ?? null)
-          : Promise.resolve(null);
-      const [preset, initialSave] = await Promise.all([presetTask, saveTask]);
-      if (getSession()?.iframe !== active.iframe || boundSessionId !== sessionId) return;
+      const launch = prepareLaunch(active);
+      const [preset, saved] = await Promise.all([launch.preset, launch.save]);
+      if (
+        pendingLaunch !== launch ||
+        getSession()?.iframe !== active.iframe ||
+        boundSessionId !== sessionId
+      )
+        return;
+      pendingLaunch = null;
+      const key = `${gameId}:progress`;
+      const resolved =
+        launch.identity === identityGeneration() &&
+        saved?.slot === "progress" &&
+        Number.isSafeInteger(saved.revision) &&
+        saved.revision >= 0 &&
+        (saved.revision === 0 ? saved.data === null : Object.hasOwn(saved, "data"));
+      if (resolved) saveRevisions.set(key, saved.revision);
+      else saveRevisions.delete(key);
+      const initialSave = resolved
+        ? saved.data
+        : allowCloudSave && gameId && !connected()
+          ? (guestSaves.get(key)?.data ?? null)
+          : null;
       reply({
         type: "gamewars:init",
         context: {
@@ -249,6 +289,7 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
           presetPath,
           preset,
           initialSave,
+          initialSaveSlot: resolved ? "progress" : null,
         },
       });
       reply({ type: "gamewars:lifecycle", state: document.hidden ? "pause" : "resume" });
@@ -442,13 +483,16 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
   });
 
   return {
+    prepareLaunch,
     resetSession() {
+      cancelLaunch();
       closeBoundPort();
       boundIframe = null;
       boundSessionId = "";
       boundBootstrapped = false;
     },
     clearSaves() {
+      cancelLaunch();
       saveRevisions.clear();
       guestSaves.clear();
     },

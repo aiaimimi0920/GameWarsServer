@@ -1,0 +1,91 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fixture } from "./fixture.mjs";
+import {
+  makeExecCtx,
+  makeMemoryEdgeCache,
+  seedPublishedWithHtml,
+  withFixedLengthStreamShim,
+  withMockCaches,
+} from "./perf-harness.mjs";
+import { hostWorker } from "./worker-fixture.mjs";
+
+test("短探测可以复用在途首窗或续窗，但不等待超过两倍的流", { timeout: 30000 }, async (t) => {
+  const f = await fixture();
+  try {
+    const worker = await hostWorker();
+    const html = Array.from({ length: 2048 }, (_, i) =>
+      i.toString(16).padStart(4, "0").repeat(256),
+    ).join("");
+    const pub = await seedPublishedWithHtml(f, { slug: "mixed-range", html });
+    const url = `https://gamewars.test/v1/games/play/${pub.pubId}/index.html`;
+    const results = [];
+    for (const offset of [0, 131072]) {
+      const gate = Promise.withResolvers();
+      const started = Promise.withResolvers();
+      const { ctx, drain } = makeExecCtx();
+      const reads = [];
+      const edge = makeMemoryEdgeCache();
+      let misses = 0;
+      const cache = {
+        ...edge.cache,
+        async match() {
+          if (++misses === 9) setImmediate(gate.resolve);
+        },
+      };
+      const env = {
+        ...f.env,
+        OBJECTS: {
+          async get(key, opts) {
+            reads.push(opts?.range ?? null);
+            started.resolve();
+            await gate.promise;
+            return f.bucket.get(key, opts);
+          },
+        },
+      };
+      const read = async (delta, length) => {
+        const start = offset + delta;
+        const end = start + length - 1;
+        const res = await worker.fetch(
+          new Request(url, {
+            headers: { Range: `bytes=${start}-${end}` },
+          }),
+          env,
+          ctx,
+        );
+        assert.equal(res.status, 206);
+        assert.equal(res.headers.get("Content-Length"), String(length));
+        assert.equal(res.headers.get("Content-Range"), `bytes ${start}-${end}/${html.length}`);
+        assert.equal(await res.text(), html.slice(start, end + 1));
+      };
+      try {
+        await withFixedLengthStreamShim(() =>
+          withMockCaches(cache, async () => {
+            const leader = read(0, 16384);
+            await started.promise;
+            const probes = [0, 1, 257, 1025, 3001, 4097, 8192].map((delta) => read(delta, 8192));
+            await Promise.all([leader, ...probes, read(3, 8191)]);
+            assert.equal(await drain(), 0);
+            assert.equal(edge.stats().puts, offset === 0 ? 1 : 0);
+          }),
+        );
+      } finally {
+        gate.resolve();
+      }
+      t.diagnostic(
+        `9 mixed offset=${offset}: R2 GET=${reads.length}, requested bytes=${reads.reduce((sum, r) => sum + (r?.length ?? html.length), 0)}`,
+      );
+      results.push(reads);
+    }
+    assert.deepEqual(results, [
+      [null, { offset: 3, length: 8191 }],
+      [
+        { offset: 131072, length: 16384 },
+        { offset: 131075, length: 8191 },
+      ],
+    ]);
+  } finally {
+    await f.dispose();
+  }
+});

@@ -1,4 +1,12 @@
 import { HttpError, json, uuid } from "../http";
+import {
+  FEED_FILES_SQL,
+  isNativeFirstPage,
+  type ManifestSnapshot,
+  manifestFields,
+  manifestQuery,
+  rememberManifests,
+} from "./feed-manifests";
 import { mayReadReview, type ReviewConfig, reviewers } from "./policy";
 
 const verifiedGameSchemaDbs = new WeakSet<D1Database>();
@@ -36,11 +44,11 @@ interface FeedRow {
   boot_files_json: string;
   overview_clip_json: string | null;
   slices_json: string;
-  files_json: string;
+  files_json?: string | null;
   published_at: number;
 }
 
-function mapFeedRow(row: FeedRow) {
+function mapFeedRow(row: FeedRow, snapshot?: ManifestSnapshot) {
   const pubId = row.publication_id;
   const basePlay = `/v1/games/play/${pubId}`;
   const overview = row.overview_clip_json ? JSON.parse(row.overview_clip_json) : null;
@@ -71,21 +79,13 @@ function mapFeedRow(row: FeedRow) {
       : null,
     climaxSlices: slices,
     defaultSliceId: String(slices[0]?.id ?? ""),
-    files: JSON.parse(row.files_json),
+    ...manifestFields(row, snapshot),
     publishedAt: row.published_at,
   };
 }
 
-const FEED_FILES_SQL = `COALESCE((
-  SELECT json_group_array(json_object('path', f.path, 'sha256', f.sha256, 'size', f.size))
-  FROM (
-    SELECT path, sha256, size FROM game_version_files
-    WHERE version_id = v.id
-    ORDER BY path ASC
-  ) f
-), '[]')`;
-
-const FEED_SLICES_SQL = `COALESCE((
+function slicesSql(version: "v.id" | "page.version_id") {
+  return `COALESCE((
   SELECT json_group_array(json_object(
     'id', s.slice_id,
     'title', s.title,
@@ -98,18 +98,74 @@ const FEED_SLICES_SQL = `COALESCE((
   ))
   FROM (
     SELECT * FROM game_version_slices
-    WHERE version_id = v.id
+    WHERE version_id = ${version}
     ORDER BY ordinal ASC
   ) s
 ), '[]')`;
+}
+
+const FEED_METADATA = `p.id AS publication_id, g.id AS game_id, v.id AS version_id, g.slug,
+  v.label, v.title, v.summary, v.orientation, v.controls_json, v.entry_path,
+  v.total_bytes, v.file_count, v.boot_files_json, v.overview_clip_json, p.published_at`;
+const PAGE_COLUMNS = `page.*, ${slicesSql("page.version_id")} AS slices_json`;
+
+export function cardsRequested(url: URL) {
+  const view = url.searchParams.get("view");
+  if (view !== null && view !== "cards") throw new HttpError(400, "INVALID_QUERY");
+  return view === "cards";
+}
+
+// sourceSql 只由内部固定的 FROM/WHERE 片段组成，所有请求参数通过 bind 传入。
+export async function readFeedPage(
+  db: D1Database,
+  sourceSql: string,
+  args: unknown[],
+  limit: number,
+  cards: boolean,
+  reuseManifests = false,
+) {
+  const ordered = `${sourceSql} ORDER BY p.id ASC LIMIT ?`;
+  // 卡片没有重型文件聚合，保留索引顺序的流式 limit + 1 查询，不物化临时页。
+  if (cards) {
+    const { results } = await db
+      .prepare(`SELECT ${FEED_METADATA}, ${slicesSql("v.id")} AS slices_json ${ordered}`)
+      .bind(...args, limit + 1)
+      .all<FeedRow>();
+    const hasNext = results.length > limit;
+    return feedPage(hasNext ? results.slice(0, limit) : results, hasNext);
+  }
+  // 原生清单每款最多 512 个文件。只计数有界候选，不为探针行展开文件或切片。
+  const files = manifestQuery(reuseManifests ? db : undefined);
+  const { results } = await db
+    .prepare(
+      `WITH candidates AS MATERIALIZED (SELECT ${FEED_METADATA} ${ordered}), page AS (
+        SELECT * FROM candidates ORDER BY publication_id LIMIT ?
+      )
+      SELECT ${PAGE_COLUMNS}, ${files.sql} AS files_json, (SELECT COUNT(*) FROM candidates) AS page_size
+      FROM page ORDER BY page.publication_id`,
+    )
+    .bind(...args, limit + 1, limit, ...files.args)
+    .all<FeedRow & { page_size: number }>();
+  const page = feedPage(results, (results[0]?.page_size ?? 0) > limit, files.snapshot);
+  if (reuseManifests) rememberManifests(db, page.items, files.snapshot);
+  return page;
+}
+
+function feedPage(results: FeedRow[], hasNext: boolean, snapshot?: ManifestSnapshot) {
+  return {
+    items: results.map((row) => mapFeedRow(row, snapshot)),
+    nextAfter: hasNext ? (results.at(-1)?.publication_id ?? null) : null,
+  };
+}
 
 export async function listGameFeed(db: D1Database, url: URL) {
-  const allowed = new Set(["limit", "after", "orientation", "q"]);
+  const allowed = new Set(["limit", "after", "orientation", "q", "view"]);
   for (const key of url.searchParams.keys()) {
     if (!allowed.has(key) || url.searchParams.getAll(key).length !== 1) {
       throw new HttpError(400, "INVALID_QUERY");
     }
   }
+  const cards = cardsRequested(url);
   const rawLimit = url.searchParams.get("limit") ?? "10";
   if (!/^[1-9][0-9]?$/.test(rawLimit) || Number(rawLimit) > 30) {
     throw new HttpError(400, "INVALID_PAGE");
@@ -145,30 +201,18 @@ export async function listGameFeed(db: D1Database, url: URL) {
     conditions.push("(v.title LIKE ? ESCAPE '\\' OR v.summary LIKE ? ESCAPE '\\')");
     args.push(`%${escaped}%`, `%${escaped}%`);
   }
-  args.push(limit + 1);
-
   try {
-    const { results } = await db
-      .prepare(
-        `SELECT p.id AS publication_id, g.id AS game_id, v.id AS version_id, g.slug,
-                v.label, v.title, v.summary, v.orientation, v.controls_json, v.entry_path,
-                v.total_bytes, v.file_count, v.boot_files_json, v.overview_clip_json,
-                ${FEED_SLICES_SQL} AS slices_json, ${FEED_FILES_SQL} AS files_json, p.published_at
-         FROM game_publications p
+    return await readFeedPage(
+      db,
+      `FROM game_publications p
          JOIN games g ON g.id = p.game_id
          JOIN game_versions v ON v.id = p.version_id
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY p.id ASC
-         LIMIT ?`,
-      )
-      .bind(...args)
-      .all<FeedRow>();
-    const hasNext = results.length > limit;
-    const slice = hasNext ? results.slice(0, limit) : results;
-    return {
-      items: slice.map(mapFeedRow),
-      nextAfter: hasNext ? (slice.at(-1)?.publication_id ?? null) : null,
-    };
+         WHERE ${conditions.join(" AND ")}`,
+      args,
+      limit,
+      cards,
+      isNativeFirstPage(url),
+    );
   } catch (error) {
     if (isMissingGamesTable(error)) return { items: [], nextAfter: null };
     throw error;
@@ -179,16 +223,13 @@ export async function getPublicGameFeedItem(db: D1Database, pubId: string) {
   try {
     const row = await db
       .prepare(
-        `SELECT p.id AS publication_id, g.id AS game_id, v.id AS version_id, g.slug,
-                v.label, v.title, v.summary, v.orientation, v.controls_json, v.entry_path,
-                v.total_bytes, v.file_count, v.boot_files_json, v.overview_clip_json,
-                ${FEED_SLICES_SQL} AS slices_json, ${FEED_FILES_SQL} AS files_json, p.published_at
+        `SELECT ${PAGE_COLUMNS}, ${FEED_FILES_SQL} AS files_json FROM (SELECT ${FEED_METADATA}
          FROM game_publications p
          JOIN games g ON g.id = p.game_id
          JOIN game_versions v ON v.id = p.version_id
          WHERE p.id = ? AND p.state = 'published' AND g.state = 'active'
            AND v.state = 'approved' AND v.game_revision = g.revision
-           AND p.version_revision = v.revision`,
+           AND p.version_revision = v.revision) page`,
       )
       .bind(pubId)
       .first<FeedRow>();
@@ -376,7 +417,7 @@ export async function getGameVersionDetail(
       db
         .prepare(
           `SELECT v.*, g.owner, g.slug, g.revision AS current_game_revision, g.state AS game_state,
-                  ${FEED_SLICES_SQL} AS slices_json,
+                  ${slicesSql("v.id")} AS slices_json,
                   p.id AS publication_id, p.state AS publication_state, p.revision AS publication_revision
            FROM game_versions v
            JOIN games g ON g.id = v.game_id

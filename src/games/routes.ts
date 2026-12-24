@@ -1,5 +1,6 @@
 import { exactFields, HttpError, readJson, revision, uuid } from "../http";
 import { parseEdgeTtl, type TrafficCacheEnv, withPublicEdgeCache } from "../traffic/cache";
+import { publicFeed } from "./feed-delta";
 import {
   parseGameControls,
   parseGameLabel,
@@ -14,7 +15,6 @@ import type { ReviewConfig } from "./policy";
 import {
   getGameVersionDetail,
   getPublicGameFeedItem,
-  listGameFeed,
   listMyGames,
   listOwnerGameVersions,
   listPendingGameReviews,
@@ -43,7 +43,7 @@ export async function publicGameRoutes(
   const publicTtl = parseEdgeTtl(env.PUBLIC_EDGE_CACHE_SECONDS, 300);
 
   if (url.pathname === "/v1/games/feed") {
-    return withPublicEdgeCache(request, publicTtl, () => listGameFeed(env.DB, url), ctx);
+    return publicFeed(request, url, env.DB, publicTtl, ctx);
   }
   const feedMatch = /^\/v1\/games\/feed\/([0-9a-f-]{36})$/.exec(url.pathname);
   if (feedMatch) {

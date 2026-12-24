@@ -182,7 +182,7 @@ function bootFeed() {
     onReady() {
       const item = currentItem();
       if (viewport.dataset) viewport.dataset.ready = "true";
-      video.pause?.();
+      releaseVideo();
       activeIframe?.focus?.();
       if (item) setStatus(`《${item.title}》首帧已就绪（0 黑屏切换）。`, "success");
     },
@@ -190,6 +190,13 @@ function bootFeed() {
       railView.saveHint.textContent = `云存档槽「${slot}」已同步（rev ${rev}）。`;
     },
   });
+
+  function releaseVideo() {
+    if (!video.getAttribute("src")) return;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+  }
 
   function destroyActiveGame() {
     playing = false;
@@ -215,9 +222,7 @@ function bootFeed() {
       socialCard.invalidate();
       destroyActiveGame();
       prewarm.stop();
-      video.pause?.();
-      video.removeAttribute?.("src");
-      video.load?.();
+      releaseVideo();
       deck.hidden = true;
       emptyBox.hidden = false;
       return;
@@ -285,6 +290,8 @@ function bootFeed() {
     const clip = currentClip();
     if (!item || !clip) return;
     prewarm.stop();
+    // 首帧就绪前保留短片最后一帧作为底图，但不再继续播放。
+    video.pause();
     destroyActiveGame();
     playing = true;
     activeMode = mode;
@@ -306,6 +313,7 @@ function bootFeed() {
     );
     activeIframe = iframe;
     iframeHost.replaceChildren(iframe);
+    bridge.prepareLaunch();
   }
 
   capFoldBtn.addEventListener("click", () => {
@@ -318,8 +326,13 @@ function bootFeed() {
     paintCurrentCard();
   });
   capNextBtn.addEventListener("click", () => {
+    const previous = currentItem();
+    const current = pageController;
     destroyActiveGame();
-    void stepGame(1);
+    // 最后一款或翻页失败时也需恢复当前短片，不能留下已释放的播放器。
+    void stepGame(1).then(() => {
+      if (!playing && current === pageController && previous === currentItem()) paintCurrentCard();
+    });
   });
   capFullBtn.addEventListener("click", () => launchGame("full"));
   playSliceBtn.addEventListener("click", () => launchGame("slice"));
@@ -355,12 +368,12 @@ function bootFeed() {
   async function stepGame(delta) {
     const target = gameIndex + delta;
     if (target < 0) return;
-    if (target >= items.length && nextAfter && !socialFilter) {
+    if (target >= items.length && nextAfter) {
       if (appending) return;
       const current = pageController;
       appending = true;
       try {
-        await fetchPublicPage(nextAfter, true);
+        await fetchCardPage(nextAfter);
         if (current !== pageController || target !== gameIndex + delta || playing) return;
       } catch (err) {
         if (!current.signal.aborted) setStatus(`加载下一页失败：${err.message}`, "error");
@@ -380,24 +393,33 @@ function bootFeed() {
   prevGameBtn.addEventListener("click", () => void stepGame(-1));
   nextGameBtn.addEventListener("click", () => void stepGame(1));
 
-  async function fetchPublicPage(after = "", append = false, reload = false) {
-    const params = new URLSearchParams({ limit: "10" });
-    if (orientationFilter) params.set("orientation", orientationFilter);
-    if (searchQuery) params.set("q", searchQuery);
+  async function fetchCardPage(after = "", reload = false) {
+    const personal = !!socialFilter;
+    const endpoint = personal ? "/v1/me/game-social" : "/v1/games/feed";
+    const params = new URLSearchParams(personal ? { kind: socialFilter } : { limit: "10" });
+    params.set("view", "cards");
+    if (!personal && orientationFilter) params.set("orientation", orientationFilter);
+    if (!personal && searchQuery) params.set("q", searchQuery);
     if (after) params.set("after", after);
     const { signal } = pageController;
-    const page = await api(`/v1/games/feed?${params}`, { publicRead: true, reload, signal });
+    const page = await api(`${endpoint}?${params}`, { publicRead: !personal, reload, signal });
     if (signal.aborted) return;
     const valid = (page.items || []).filter(
       (entry) => Array.isArray(entry?.climaxSlices) && entry.climaxSlices.length > 0,
     );
-    items = append ? [...items, ...valid] : valid;
     nextAfter = page.nextAfter || null;
-    if (!append) {
+    if (after) {
+      items.push(...valid);
+    } else {
+      items = valid;
       gameIndex = 0;
       clipIndex = items[0]?.overviewClip ? 1 : 0;
     }
     paintCurrentCard();
+    if (personal) {
+      setStatus(`已加载 ${items.length} 款个人互动游戏。`);
+      return;
+    }
     setStatus(
       items.length
         ? `GameWars 游戏流已就绪（共 ${items.length} 款分片秒玩游戏）。`
@@ -437,26 +459,7 @@ function bootFeed() {
         setStatus("已打开分享的爽点片段，点击即可秒玩。", "success");
         return;
       }
-      if (socialFilter) {
-        const list = await api(`/v1/me/game-social?kind=${encodeURIComponent(socialFilter)}`, {
-          signal,
-        });
-        if (signal.aborted) return;
-        const fullItems = await Promise.all(
-          (list.items || []).map((entry) =>
-            api(`/v1/games/feed/${entry.publicationId}`, { publicRead: true, signal }),
-          ),
-        );
-        if (signal.aborted) return;
-        items = fullItems;
-        nextAfter = null;
-        gameIndex = 0;
-        clipIndex = items[0]?.overviewClip ? 1 : 0;
-        paintCurrentCard();
-        setStatus(`已加载 ${items.length} 款个人互动游戏。`);
-        return;
-      }
-      await fetchPublicPage("", false, reload);
+      await fetchCardPage("", reload);
     } catch (err) {
       if (signal.aborted) return;
       items = [];
@@ -483,6 +486,7 @@ function bootFeed() {
       void socialCard.syncPublication(item.publicationId);
     },
     resetIdentity() {
+      destroyActiveGame();
       bridge.clearSaves();
       socialCard.invalidate();
       railView.reset(true);

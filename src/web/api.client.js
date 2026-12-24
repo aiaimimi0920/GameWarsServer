@@ -2,13 +2,20 @@ let credential = "";
 let sessionCsrf = "";
 let generation = 0;
 const controllers = new Set();
+const publicControllers = new Set();
 const keys = new Map();
 let logoutJob = null;
 
 export function setCredential(value) {
-  stopRequests();
-  generation += 1;
+  resetCredentials(false);
   credential = value.trim();
+}
+
+function resetCredentials(keepPublic) {
+  if (!keepPublic) stopRequests();
+  else for (const controller of controllers) controller.abort();
+  generation += 1;
+  credential = "";
   sessionCsrf = "";
   keys.clear();
 }
@@ -17,14 +24,21 @@ export function connected() {
   return credential.length > 0 || sessionCsrf.length > 0;
 }
 
+// 供跨多个异步步骤的启动流程校验身份，不暴露凭据。
+export function identityGeneration() {
+  return generation;
+}
+
 export function setSession(csrf) {
-  setCredential("");
+  // 首屏并行恢复登录时，匿名公开流不携带身份，不能因 /auth/session 先完成而被取消。
+  resetCredentials(!connected());
   if (!/^[0-9a-f]{64}$/.test(csrf)) throw new Error("INVALID_SESSION");
   sessionCsrf = csrf;
 }
 
 export function stopRequests() {
   for (const controller of controllers) controller.abort();
+  for (const controller of publicControllers) controller.abort();
 }
 
 async function authJson(path, options = {}) {
@@ -113,7 +127,8 @@ export async function withResponse(
   const abort = () => controller.abort();
   if (signal?.aborted) controller.abort();
   signal?.addEventListener("abort", abort, { once: true });
-  controllers.add(controller);
+  const pending = publicRead ? publicControllers : controllers;
+  pending.add(controller);
   const timer = setTimeout(abort, raw ? 180000 : 30000);
   let response;
   try {
@@ -136,7 +151,7 @@ export async function withResponse(
       },
       ...(body === undefined ? {} : { body: raw ? body : JSON.stringify(body) }),
     });
-    if (current !== generation || controller.signal.aborted)
+    if ((!publicRead && current !== generation) || controller.signal.aborted)
       throw new DOMException("Aborted", "AbortError");
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
@@ -145,13 +160,15 @@ export async function withResponse(
         code: result.error,
       });
     }
-    return await consume(response);
+    const result = await consume(response);
+    if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+    return result;
   } finally {
     signal?.removeEventListener("abort", abort);
     if (response?.body && !response.bodyUsed && !response.body.locked)
       await response.body.cancel().catch(() => {});
     clearTimeout(timer);
-    controllers.delete(controller);
+    pending.delete(controller);
   }
 }
 

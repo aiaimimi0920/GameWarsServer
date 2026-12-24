@@ -162,24 +162,24 @@ export async function putGameSave(
     client_platform: string;
     updated_at: number;
   }
-  let game: { id: string } | undefined;
-  let prev: PrevSaveRow | undefined;
+  // 无行代表游戏不可用；有行但 revision 为 NULL 代表该账号尚未创建此槽。
+  let row: PrevSaveRow | { revision: null } | null;
   try {
-    const [gameBatch, prevBatch] = await db.batch([
-      db.prepare("SELECT id FROM games WHERE id = ? AND state = 'active'").bind(gameId),
-      db
-        .prepare(
-          "SELECT revision, size, sha256, object_key, client_platform, updated_at FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?",
-        )
-        .bind(principal, gameId, slot),
-    ]);
-    game = (gameBatch as D1Result<{ id: string }>).results[0];
-    prev = (prevBatch as D1Result<PrevSaveRow>).results[0];
+    row = await db
+      .prepare(
+        `SELECT s.revision, s.size, s.sha256, s.object_key, s.client_platform, s.updated_at
+         FROM games g LEFT JOIN game_saves s
+           ON s.principal = ? AND s.game_id = g.id AND s.slot = ?
+         WHERE g.id = ? AND g.state = 'active'`,
+      )
+      .bind(principal, slot, gameId)
+      .first<PrevSaveRow | { revision: null }>();
   } catch (error) {
     if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
     throw error;
   }
-  if (!game) throw new HttpError(404, "NOT_FOUND");
+  if (!row) throw new HttpError(404, "NOT_FOUND");
+  const prev = row.revision === null ? undefined : row;
 
   const conflict = (prev?.revision ?? 0) !== body.expectedRevision;
   if (conflict && (!rawIdem || prev?.revision !== body.expectedRevision + 1)) {

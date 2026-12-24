@@ -1,5 +1,6 @@
 import { exactFields, HttpError, json, readJson, uuid } from "../http";
 import { parseEdgeTtl, type TrafficCacheEnv, withPublicEdgeCache } from "../traffic/cache";
+import { cardsRequested } from "./records";
 import {
   creatorWorks,
   gameSocial,
@@ -20,7 +21,7 @@ function noQuery(url: URL) {
 function page(url: URL, withKind = false) {
   for (const [key] of url.searchParams) {
     if (
-      !(key === "after" || key === "limit" || (withKind && key === "kind")) ||
+      !(key === "after" || key === "limit" || (withKind && (key === "kind" || key === "view"))) ||
       url.searchParams.getAll(key).length !== 1
     ) {
       throw new HttpError(400, "INVALID_QUERY");
@@ -114,7 +115,7 @@ export async function privateGameSocialRoutes(request: Request, db: D1Database, 
     const { after, limit } = page(url, true);
     const kind = url.searchParams.get("kind") ?? "";
     if (!isSocialKind(kind)) throw new HttpError(400, "INVALID_GAME_SOCIAL_KIND");
-    return json(await socialLibrary(db, principal, kind, after, limit));
+    return json(await socialLibrary(db, principal, kind, after, limit, cardsRequested(url)));
   }
   const social = /^\/v1\/me\/games\/([^/]+)\/social(?:\/([^/]+))?$/.exec(pathname);
   if (social) {

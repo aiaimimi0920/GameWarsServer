@@ -145,11 +145,15 @@ export function safeGamePath(raw: unknown): string {
   return raw;
 }
 
-export function contentTypeForGamePath(filePath: string): string {
+export function knownGameContentType(filePath: string): string | undefined {
   const lower = filePath.toLowerCase();
   const dot = lower.lastIndexOf(".");
   const ext = dot >= 0 ? lower.slice(dot) : "";
-  const mime = MIME_BY_EXT[ext];
+  return MIME_BY_EXT[ext];
+}
+
+export function contentTypeForGamePath(filePath: string): string {
+  const mime = knownGameContentType(filePath);
   if (!mime) throw new HttpError(422, "UNSUPPORTED_GAME_FILE_TYPE");
   return mime;
 }

@@ -113,6 +113,29 @@ test("就绪探针、创作者资料、喜欢/收藏/关注幂等互动、下架
       principal: "user:player",
     });
     assert.equal(followed.body.items.length, 2);
+    assert.deepEqual(Object.keys(followed.body.items[0]).sort(), [
+      "gameId",
+      "publicationId",
+      "summary",
+      "title",
+    ]);
+    const library = (suffix, principal = "user:player") =>
+      f.request("GET", `/v1/me/game-social?kind=${suffix}&view=cards`, undefined, { principal });
+    const page = await library("follow&limit=1");
+    assert.equal(page.headers.get("cache-control"), "no-store");
+    assert.equal(page.body.items.length, 1);
+    assert.equal(page.body.nextAfter, followed.body.items[0].publicationId);
+    const tail = await library(`follow&limit=1&after=${page.body.nextAfter}`);
+    assert.equal(tail.body.items[0].publicationId, followed.body.items[1].publicationId);
+    assert.equal(tail.body.nextAfter, null);
+    assert.deepEqual((await library("follow", "user:other")).body.items, []);
+    for (const kind of ["like", "bookmark"]) {
+      const result = await library(kind);
+      assert.deepEqual(
+        result.body.items.map((item) => item.publicationId),
+        [first.pubId],
+      );
+    }
 
     // 下架后从公开作者列表、社交读取与玩家收藏列表中立即隐藏
     await f.db
@@ -128,6 +151,7 @@ test("就绪探针、创作者资料、喜欢/收藏/关注幂等互动、下架
       principal: "user:player",
     });
     assert.deepEqual(bookmarks.body.items, []);
+    assert.deepEqual((await library("bookmark")).body.items, []);
 
     const authorWorks = await f.request(
       "GET",

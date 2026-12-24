@@ -1,4 +1,5 @@
 import { HttpError } from "../http";
+import { forgetManifest, manifestFileHint } from "./feed-manifests";
 
 interface FileInfo {
   sha256: string;
@@ -43,18 +44,23 @@ export async function publishedFile(
     hints.set(db, cache);
   }
   const key = `${pubId}/${path}`;
-  const hint = cache.get(key);
-  if (hint && hint.until > Date.now()) {
+  let cached = cache.get(key);
+  if (cached && cached.until <= Date.now()) {
+    cache.delete(key);
+    cached = undefined;
+  }
+  const hint = cached ?? manifestFileHint(db, pubId, path);
+  if (hint) {
     const current = await db
       .prepare(`${BINDING} ${TABLES} WHERE p.id = ?`)
       .bind(pubId)
       .first<Binding>();
-    if (!current?.available) cache.delete(key);
+    if (!current?.available || current.version_id !== hint.versionId) {
+      if (cache.get(key) === cached) cache.delete(key);
+      forgetManifest(db, pubId, hint.versionId);
+    }
     requireCurrent(current);
     if (current.version_id === hint.versionId) return hint.file;
-    cache.delete(key);
-  } else if (hint) {
-    cache.delete(key);
   }
   // 冷读或跨机房重发布：在同一快照中重新校验绑定并解析文件。
   const row = await db

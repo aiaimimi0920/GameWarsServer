@@ -1,4 +1,5 @@
 import { HttpError } from "../http";
+import { readFeedPage } from "./records";
 
 export type GameSocialKind = "like" | "bookmark" | "follow";
 
@@ -165,40 +166,28 @@ export async function socialLibrary(
   kind: GameSocialKind,
   after: string,
   limit: number,
+  cards = false,
 ) {
-  if (kind === "follow") {
-    return listWorks(
-      db,
-      "EXISTS (SELECT 1 FROM game_creator_follows f WHERE f.creator_id = c.id AND f.principal = ?)",
-      [principal],
-      after,
-      limit,
-    );
-  }
-  return listWorks(
-    db,
-    "EXISTS (SELECT 1 FROM game_reactions r WHERE r.game_id = g.id AND r.principal = ? AND r.kind = ?)",
-    [principal, kind],
-    after,
-    limit,
-  );
-}
-
-async function listWorks(
-  db: D1Database,
-  predicate: string,
-  args: string[],
-  after: string,
-  limit: number,
-) {
-  const { results } = await db
+  const predicate =
+    kind === "follow"
+      ? "EXISTS (SELECT 1 FROM game_creator_follows f WHERE f.creator_id = c.id AND f.principal = ?)"
+      : "EXISTS (SELECT 1 FROM game_reactions r WHERE r.game_id = g.id AND r.principal = ? AND r.kind = ?)";
+  const args = kind === "follow" ? [principal] : [principal, kind];
+  const source = `${works} WHERE ${published} AND ${predicate} AND p.id > ?`;
+  if (cards) return readFeedPage(db, source, [...args, after], limit, true);
+  const query = db
     .prepare(
       `SELECT p.id AS publicationId, g.id AS gameId, v.title, v.summary
-       ${works} WHERE ${published} AND ${predicate} AND p.id > ?
+       ${source}
        ORDER BY p.id LIMIT ?`,
     )
-    .bind(...args, after, limit + 1)
-    .all<{ publicationId: string; gameId: string; title: string; summary: string }>();
+    .bind(...args, after, limit + 1);
+  const { results } = await query.all<{
+    publicationId: string;
+    gameId: string;
+    title: string;
+    summary: string;
+  }>();
   const items = results.slice(0, limit);
   return {
     items,

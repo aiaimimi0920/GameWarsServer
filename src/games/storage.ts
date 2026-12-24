@@ -2,8 +2,19 @@ import { HttpError, json } from "../http";
 import { defaultEdgeCache, ifNoneMatch, notModified } from "../traffic/cache";
 import { inspectMp4DurationMs, MAX_GAME_BLOB_BYTES, safeGamePath } from "./manifest";
 import { publishedFile } from "./published-file";
-import { downloadRange } from "./range";
+import {
+  downloadRange,
+  joinPrefix,
+  MIN_WARM_RANGE_BYTES,
+  openPrefix,
+  openWindow,
+  SMALL_BLOB_BYTES,
+  sharedProbe,
+  warmRangeOffset,
+} from "./range";
+import { cachedBody, matchTail, warmRange } from "./range-tail";
 import { sha256HexFromBytes } from "./saves";
+import { MAX_SHARED_BYTES, openSmallBlob, pendingSmallBlob } from "./small-blob";
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const MAX_EDGE_CACHED_BLOB_BYTES = 16 * 1024 * 1024;
@@ -247,153 +258,216 @@ async function respondWithGameBlob(
     return notModified(baseHeaders);
   }
   const range = downloadRange(request, file.size, file.sha256.slice(0, 32));
+  // 播放器的 bytes=0- 等请求可能覆盖整块。对外仍是 206，内部复用完整 200 流和缓存键。
+  const partial = range && range.length < file.size ? range : null;
+  const shareable = file.size > 0 && file.size <= MAX_SHARED_BYTES;
+  const requestedBytes = (data: ArrayBuffer) =>
+    partial ? new Uint8Array(data, partial.offset, partial.length) : data;
+  const contentRange = range
+    ? `bytes ${range.offset}-${range.offset + range.length - 1}/${file.size}`
+    : null;
+  const response = (
+    body: ReadableStream | ArrayBuffer | Uint8Array | null,
+    cache?: "HIT" | "MISS",
+  ) =>
+    new Response(body, {
+      status: range ? 206 : 200,
+      headers: {
+        ...baseHeaders,
+        "Content-Length": String(range?.length ?? file.size),
+        ...(contentRange ? { "Content-Range": contentRange } : {}),
+        ...(cache ? { "X-GameWars-Blob-Cache": cache } : {}),
+      },
+    });
   const r2Key = `game-blobs/${file.sha256}`;
   const canUseEdgeBlobCache = allowEdgeBlobCache && file.size <= MAX_EDGE_CACHED_BLOB_BYTES;
   const edgeCache = canUseEdgeBlobCache ? defaultEdgeCache() : null;
+  // 发布状态和区间已按请求校验。回填中的同桶小块无需再次构造缓存键和查询边缘缓存。
+  if (shareable && edgeCache && ctx && request.method === "GET" && !request.signal.aborted) {
+    const pending = pendingSmallBlob(bucket, file);
+    if (pending) return response(requestedBytes(await pending), "MISS");
+  }
   const blobCacheKey = edgeCache
     ? new Request(`https://edge-blob.gamewars.internal/${file.sha256}`, { method: "GET" })
     : null;
   let edgeBlobIgnoredRange = false;
 
   if (edgeCache && blobCacheKey) {
-    const contentRange = range
-      ? `bytes ${range.offset}-${range.offset + range.length - 1}/${file.size}`
-      : null;
-    const lookup = range
+    if (partial && request.method !== "HEAD" && file.size > 1024 * 1024) {
+      const pending = matchTail(bucket, r2Key, edgeCache, blobCacheKey, file.size, partial);
+      if (pending) {
+        const tail = await pending;
+        if (tail) return response(tail, "HIT");
+      }
+    }
+    const lookup = partial
       ? new Request(blobCacheKey.url, {
-          headers: { Range: `bytes=${range.offset}-${range.offset + range.length - 1}` },
+          headers: { Range: `bytes=${partial.offset}-${partial.offset + partial.length - 1}` },
         })
       : blobCacheKey;
     const hit = await edgeCache.match(lookup);
     // Cache API 可能忽略 Range；不能把完整的 200 当作切片发送。
     if (
       hit?.body &&
-      hit.status === (range ? 206 : 200) &&
-      hit.headers.get("Content-Range") === contentRange &&
+      hit.status === (partial ? 206 : 200) &&
+      hit.headers.get("Content-Range") === (partial ? contentRange : null) &&
       hit.headers.get("Content-Length") === String(range?.length ?? file.size)
     ) {
       if (request.method === "HEAD") await hit.body.cancel();
-      return new Response(request.method === "HEAD" ? null : hit.body, {
-        status: hit.status,
-        headers: {
-          ...baseHeaders,
-          "Content-Length": String(range?.length ?? file.size),
-          ...(contentRange ? { "Content-Range": contentRange } : {}),
-          "X-GameWars-Blob-Cache": "HIT",
-        },
-      });
+      return response(request.method === "HEAD" ? null : hit.body, "HIT");
     }
     if (hit) edgeBlobIgnoredRange = true;
-    await hit?.body?.cancel();
+    // 有的 POP 忽略 Range。仅对长度吻合的小整块在本地切片，其他情况精确回源。
+    if (
+      partial &&
+      shareable &&
+      hit?.body &&
+      hit.status === 200 &&
+      !hit.headers.has("Content-Range") &&
+      hit.headers.get("Content-Length") === String(file.size)
+    ) {
+      const data = await hit.arrayBuffer();
+      if (data.byteLength === file.size) return response(requestedBytes(data), "HIT");
+    } else {
+      await hit?.body?.cancel();
+    }
   }
 
   if (request.method === "HEAD") {
     const head = await bucket.head(r2Key);
     if (!head) throw new HttpError(404, "NOT_FOUND");
-    return new Response(null, {
-      status: range ? 206 : 200,
-      headers: {
-        ...baseHeaders,
-        "Content-Length": String(range?.length ?? file.size),
-        ...(range
-          ? {
-              "Content-Range": `bytes ${range.offset}-${range.offset + range.length - 1}/${file.size}`,
-            }
-          : {}),
-      },
-    });
+    return response(null);
   }
-  const object = await bucket.get(r2Key, range ? { range } : undefined);
+  const cacheResponse = (body: ReadableStream | ArrayBuffer) =>
+    cachedBody(body, file.size, contentType);
+  const canWarm = () =>
+    !warmingBlobs.has(file.sha256) && pendingCacheBytes + file.size <= MAX_EDGE_CACHED_BLOB_BYTES;
+  const releaseWarm = () => {
+    warmingBlobs.delete(file.sha256);
+    pendingCacheBytes -= file.size;
+  };
+  if (
+    shareable &&
+    edgeCache &&
+    blobCacheKey &&
+    ctx &&
+    (!partial || (!edgeBlobIgnoredRange && !request.signal.aborted))
+  ) {
+    // match 等待期间其他请求也可能刚发起回源。
+    const pending = pendingSmallBlob(bucket, file);
+    if (pending) return response(requestedBytes(await pending), "MISS");
+    const read = canWarm() && openSmallBlob(bucket, r2Key, file, !!partial);
+    if (read) {
+      warmingBlobs.add(file.sha256);
+      pendingCacheBytes += file.size;
+      ctx.waitUntil(
+        read.bytes
+          .then((data) => edgeCache.put(blobCacheKey, cacheResponse(data)))
+          .catch(() => {})
+          .finally(() => {
+            read.release();
+            releaseWarm();
+          }),
+      );
+      return response(
+        partial ? requestedBytes(await read.bytes) : (await read.streams).clientBody,
+        "MISS",
+      );
+    }
+  }
+  if (
+    allowEdgeBlobCache &&
+    ctx &&
+    partial &&
+    file.size > SMALL_BLOB_BYTES &&
+    !request.signal.aborted
+  ) {
+    const probe = sharedProbe(ctx, bucket, r2Key, file.size, partial);
+    if (probe) return response(await probe, edgeCache ? "MISS" : undefined);
+  }
+  // 只有首窗能发起整块回填读取，已被首窗覆盖的请求可复用其字节。
+  if (
+    partial &&
+    partial.length >= MIN_WARM_RANGE_BYTES &&
+    partial.length <= SMALL_BLOB_BYTES &&
+    file.size > MAX_SHARED_BYTES &&
+    edgeCache &&
+    blobCacheKey &&
+    ctx &&
+    !edgeBlobIgnoredRange &&
+    !request.signal.aborted
+  ) {
+    const joined = joinPrefix(bucket, r2Key, file.size, partial);
+    if (joined) return response(await joined, "MISS");
+    if (partial.offset === 0 && canWarm()) {
+      warmingBlobs.add(file.sha256);
+      pendingCacheBytes += file.size;
+      try {
+        const prefix = await openPrefix(bucket, r2Key, file.size, partial.length, request.signal);
+        const result = response(prefix.readable, "MISS");
+        const put =
+          prefix.cacheBody && edgeCache.put(blobCacheKey, cacheResponse(prefix.cacheBody));
+        // 慢客户端也计入预算。管道失败会传给响应流；缓存写入仍是尽力而为。
+        ctx.waitUntil(Promise.allSettled([prefix.done, prefix.bytes, put]).finally(releaseWarm));
+        return result;
+      } catch (error) {
+        releaseWarm();
+        throw error;
+      }
+    }
+  }
+  const opening =
+    allowEdgeBlobCache && ctx && file.size > MAX_SHARED_BYTES && !request.signal.aborted
+      ? openWindow(ctx, bucket, r2Key, file.size, partial)
+      : undefined;
+  const object = await (opening ??
+    (partial ? bucket.get(r2Key, { range: partial }) : bucket.get(r2Key)));
   if (!object) throw new HttpError(404, "NOT_FOUND");
-  if (range) {
-    // 针对 MP4 短片等冷 Range 首击，在不阻塞当前 206 响应的前提下后台单飞回填 POP 边缘块缓存，
-    // 使后续切片与所有用户的 Range 请求直接命中边缘缓存（0 次 R2 读）。
+  if (object.body instanceof ArrayBuffer || object.body instanceof Uint8Array)
+    return response(object.body, edgeCache ? "MISS" : undefined);
+  if (partial) {
+    // 缓存查找和并发合并不受回填阈值影响。
     if (
       edgeCache &&
       blobCacheKey &&
       ctx &&
+      !request.signal.aborted &&
       !edgeBlobIgnoredRange &&
-      !warmingBlobs.has(file.sha256) &&
-      pendingCacheBytes + file.size <= MAX_EDGE_CACHED_BLOB_BYTES
+      canWarm()
     ) {
-      warmingBlobs.add(file.sha256);
-      pendingCacheBytes += file.size;
-      const warmJob = bucket
-        .get(r2Key)
-        .then((full) =>
-          full
-            ? edgeCache.put(
-                blobCacheKey,
-                new Response(full.body, {
-                  status: 200,
-                  headers: {
-                    "Content-Type": contentType,
-                    "Content-Length": String(file.size),
-                    "Cache-Control": "public, max-age=31536000, immutable",
-                  },
-                }),
-              )
-            : undefined,
+      const start = warmRangeOffset(bucket, r2Key, file.size, partial);
+      if (start !== null) {
+        warmingBlobs.add(file.sha256);
+        pendingCacheBytes += file.size;
+        const warmJob = warmRange(
+          bucket,
+          r2Key,
+          edgeCache,
+          blobCacheKey,
+          file.size,
+          contentType,
+          start,
         )
-        .catch(() => {})
-        .finally(() => {
-          warmingBlobs.delete(file.sha256);
-          pendingCacheBytes -= file.size;
-        });
-      ctx.waitUntil(warmJob);
+          .catch(() => {})
+          .finally(releaseWarm);
+        ctx.waitUntil(warmJob);
+      }
     }
-    return new Response(object.body, {
-      status: 206,
-      headers: {
-        ...baseHeaders,
-        "Content-Length": String(range.length),
-        "Content-Range": `bytes ${range.offset}-${range.offset + range.length - 1}/${file.size}`,
-        ...(edgeCache ? { "X-GameWars-Blob-Cache": "MISS" } : {}),
-      },
-    });
+    return response(object.body, edgeCache ? "MISS" : undefined);
   }
   // 按整个文件预留并行回填预算；超出预算直接流式返回，不创建额外分支。
-  if (
-    edgeCache &&
-    blobCacheKey &&
-    ctx &&
-    !warmingBlobs.has(file.sha256) &&
-    pendingCacheBytes + file.size <= MAX_EDGE_CACHED_BLOB_BYTES
-  ) {
+  if (edgeCache && blobCacheKey && ctx && canWarm()) {
     const [clientBody, cacheBody] = object.body.tee();
     warmingBlobs.add(file.sha256);
     pendingCacheBytes += file.size;
     const putJob = edgeCache
-      .put(
-        blobCacheKey,
-        new Response(cacheBody, {
-          status: 200,
-          headers: {
-            "Content-Type": contentType,
-            "Content-Length": String(file.size),
-            "Cache-Control": "public, max-age=31536000, immutable",
-          },
-        }),
-      )
+      .put(blobCacheKey, cacheResponse(cacheBody))
       .catch(() => {})
-      .finally(() => {
-        warmingBlobs.delete(file.sha256);
-        pendingCacheBytes -= file.size;
-      });
+      .finally(releaseWarm);
     ctx.waitUntil(putJob);
-    return new Response(clientBody, {
-      status: 200,
-      headers: {
-        ...baseHeaders,
-        "Content-Length": String(file.size),
-        "X-GameWars-Blob-Cache": "MISS",
-      },
-    });
+    return response(clientBody, "MISS");
   }
-  return new Response(object.body, {
-    status: 200,
-    headers: { ...baseHeaders, "Content-Length": String(file.size) },
-  });
+  return response(object.body, range && edgeCache ? "MISS" : undefined);
 }
 
 export async function streamPublishedGameFile(

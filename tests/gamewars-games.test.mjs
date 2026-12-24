@@ -292,6 +292,21 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
       bundle.files.find((x) => x.path === "index.html"),
     );
 
+    const cardsUrl = "/v1/games/feed?limit=10&view=cards";
+    const cards = await f.request("GET", cardsUrl, undefined, {
+      token: null,
+      headers: { "if-none-match": feed.headers.get("etag") },
+    });
+    assert.equal(cards.status, 200);
+    const expected = { ...feed.body.items[0] };
+    delete expected.files;
+    assert.deepEqual(cards.body, { items: [expected], nextAfter: null });
+    const unchanged = await f.request("GET", cardsUrl, undefined, {
+      token: null,
+      headers: { "if-none-match": cards.headers.get("etag") },
+    });
+    assert.equal(unchanged.status, 304);
+
     // 核验 0002 / 0003 热点复合与覆盖索引存在，且单作品详情 / 社交公开接口支持 ETag 304 零载荷协商
     const idxRow = await f.db
       .prepare(

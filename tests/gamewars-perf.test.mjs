@@ -69,6 +69,12 @@ test("公开边缘缓存单飞合并冷 MISS、安全吸收 404 waitUntil 并阻
         [404, 404, 404, 404],
       );
 
+      const cardsUrl = `${feedUrl}&view=cards`;
+      const cards = await worker.fetch(new Request(cardsUrl), env, ctx);
+      assert.equal((await cards.json()).items[0].publicationId, seeded.pubId);
+      assert.equal(await drain(), 0);
+      assert.equal(edge.entries.has(cardsUrl), true);
+
       // 慢冷查在途期间执行下架，陈旧航班不得把已下架作品回填进边缘缓存
       await edge.cache.delete(new Request(feedUrl));
       const gate = Promise.withResolvers();
@@ -107,6 +113,7 @@ test("公开边缘缓存单飞合并冷 MISS、安全吸收 404 waitUntil 并阻
       await inflightFeed;
       assert.equal(await drain(), 0);
       assert.equal(edge.entries.has(feedUrl), false);
+      assert.equal(edge.entries.has(cardsUrl), false);
     });
   } finally {
     await f.dispose();
@@ -164,7 +171,7 @@ test("已发布资产复用版本文件提示与 Range/HEAD 边缘块缓存，�
       assert.equal(r2Reads, 1);
       assert.equal(stats.prepareSql.filter((s) => s.includes("game_version_files")).length, 1);
 
-      // Cache API 忽略 Range 返回完整 200 时绝不误当 206 下发，自动回退 R2 精确切片
+      // Cache API 忽略 Range 返回小整块 200 时自行切片，不将完整 200 当 206 下发。
       const noRangeEdge = makeMemoryEdgeCache({ supportRange: false });
       noRangeEdge.entries.set(
         `https://edge-blob.gamewars.internal/${seeded.sha}`,
@@ -177,8 +184,9 @@ test("已发布资产复用版本文件提示与 Range/HEAD 边缘块缓存，�
           ctx,
         );
         assert.equal(fb.status, 206);
+        assert.equal(fb.headers.get("X-GameWars-Blob-Cache"), "HIT");
         assert.equal(await fb.text(), "<!doctype html>");
-        assert.equal(r2Reads, 2);
+        assert.equal(r2Reads, 1);
       });
 
       // 重发布 v2 后即时切新版本；下架后即时 410
@@ -425,7 +433,7 @@ test("MP4 4 KiB 滑窗合并 R2 探测、存档前置校验免 D1、损坏校验
       assert.equal(firstRange.headers.get("X-GameWars-Blob-Cache"), "MISS");
       assert.equal(await firstRange.text(), "<!doc");
       assert.equal(await rDrain(), 0);
-      assert.equal(rangeR2Gets, 2, "冷 Range 首击读 1 次切片 + 后台单飞回填 1 次整块");
+      assert.equal(rangeR2Gets, 1, "小块冷 Range 切片和回填共用一次整块读取");
 
       const secondRange = await worker.fetch(
         new Request(pUrl, { headers: { Range: "bytes=5-14" } }),
@@ -435,7 +443,7 @@ test("MP4 4 KiB 滑窗合并 R2 探测、存档前置校验免 D1、损坏校验
       assert.equal(secondRange.status, 206);
       assert.equal(secondRange.headers.get("X-GameWars-Blob-Cache"), "HIT");
       assert.equal(await secondRange.text(), "type html>");
-      assert.equal(rangeR2Gets, 2, "热 Range 命中 POP 边缘块缓存，零 R2 读");
+      assert.equal(rangeR2Gets, 1, "热 Range 命中 POP 边缘块缓存，零 R2 读");
     });
   } finally {
     await f.dispose();
