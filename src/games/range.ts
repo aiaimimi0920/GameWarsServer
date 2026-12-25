@@ -84,6 +84,7 @@ export function joinPrefix(bucket: R2Bucket, key: string, size: number, range: W
 }
 
 export function openPrefix(
+  ctx: ExecutionContext,
   bucket: R2Bucket,
   key: string,
   size: number,
@@ -91,16 +92,19 @@ export function openPrefix(
   signal: AbortSignal,
 ) {
   let followers: Promise<ArrayBuffer> | undefined;
-  const opened = bucket.get(key).then(async (full) => {
-    if (!full) throw new HttpError(404, "NOT_FOUND");
-    if (full.size !== size) {
-      await full.body.cancel();
-      throw new Error("BLOB_SIZE_MISMATCH");
-    }
-    // 无等待者时在分流前同步关闭加入窗口；否则已创建的副本可供同批请求继续加入。
-    if (!followers) openingPrefixes.delete(key);
-    const [clientBody, cacheBody] = signal.aborted ? [full.body] : full.body.tee();
-    return { ...streamPrefix(clientBody, length, followers !== undefined), cacheBody };
+  // 首窗回填本来就读整块。中等块借用整读预算登记这条流，只有整读跟随者到达才分流。
+  const id = size <= SMALL_BLOB_BYTES ? `${key}:${size}:0:${size}` : undefined;
+  const source =
+    id && pendingWindows.size < MAX_WINDOWS && !pendingWindows.has(id)
+      ? startWindow(ctx, bucket, key, size, null, id).then(({ body }) => body)
+      : exactBody(bucket, key, size, null);
+  const opened = source.then((body) => {
+    const [clientBody, cacheBody] = signal.aborted ? [body] : body.tee();
+    const prefix = streamPrefix(clientBody, length, followers !== undefined);
+    // 没有副本就立即关闭加入窗口。已有副本只共享到首窗收完，不等整块回填。
+    if (prefix.bytes) prefix.bytes = prefix.bytes.finally(() => openingPrefixes.delete(key));
+    else openingPrefixes.delete(key);
+    return { ...prefix, cacheBody };
   });
   const flight = {
     bucket,
@@ -117,7 +121,10 @@ export function openPrefix(
     },
   };
   openingPrefixes.set(key, flight);
-  return opened.finally(() => openingPrefixes.delete(key));
+  return opened.catch((error) => {
+    openingPrefixes.delete(key);
+    throw error;
+  });
 }
 
 // 对外仍是定长 206。只终止客户端分支，回填分支继续消费同一次 R2 GET 的尾部。
@@ -205,9 +212,20 @@ export function sharedProbe(
   return bytes;
 }
 
-// 大文件续窗与中等整块共用预算，最多 16 个 256 KiB 副本。
+// 大文件续窗与中等文件的整块、局部读取共用预算，最多 16 个 256 KiB 副本。
 const pendingWindows = new Map<string, Opening>();
 const MAX_WINDOWS = 16;
+
+// 中等文件的整块与局部请求可能交错到达。只加入已开始的整块，短探测仍独立读取。
+export function joinWhole(bucket: R2Bucket, key: string, size: number, range: WindowRange) {
+  if (!pendingWindows.size || size > SMALL_BLOB_BYTES || range.length * 2 < size) return;
+  const pending = pendingWindows.get(`${key}:${size}:0:${size}`);
+  if (pending?.bucket === bucket && covers(pending, range)) {
+    // 同时被首窗和整读覆盖时，首窗收完就能交付，不必等尾段。
+    return joinPrefix(bucket, key, size, range) ?? joinWindow(pending, range);
+  }
+}
+
 // 只查询在途窗口，不额外扩大任何请求的读取范围。
 function coveringWindow(
   windows: Map<string, Opening>,
@@ -237,9 +255,11 @@ export function openWindow(
   size: number,
   partial: WindowRange | null,
 ) {
-  if (partial && (!partial.offset || size <= SMALL_BLOB_BYTES)) return;
+  // 大文件首窗和短探测走独立通道。中等块的局部读取保留发起者的流和整块回填。
+  if (size > SMALL_BLOB_BYTES && (!partial?.offset || partial.length < MIN_WARM_RANGE_BYTES))
+    return;
   const range = partial ?? { offset: 0, length: size };
-  if (range.length < MIN_WARM_RANGE_BYTES || range.length > SMALL_BLOB_BYTES) return;
+  if (range.length > SMALL_BLOB_BYTES) return;
   const id = `${key}:${size}:${range.offset}:${range.length}`;
   const pending =
     pendingWindows.get(id) ?? (partial && coveringWindow(pendingWindows, bucket, key, size, range));
@@ -248,6 +268,18 @@ export function openWindow(
     return joinWindow(pending, range).then((body) => ({ body }));
   }
   if (pendingWindows.size >= MAX_WINDOWS) return;
+  return startWindow(ctx, bucket, key, size, partial, id);
+}
+
+function startWindow(
+  ctx: ExecutionContext,
+  bucket: R2Bucket,
+  key: string,
+  size: number,
+  partial: WindowRange | null,
+  id: string,
+) {
+  const range = partial ?? { offset: 0, length: size };
   let followers: Promise<ArrayBuffer> | undefined;
   const opened = exactBody(bucket, key, size, partial)
     .then((body) => {

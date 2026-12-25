@@ -1,10 +1,17 @@
+import { openWindow, SMALL_BLOB_BYTES } from "./range";
+import { MAX_SHARED_BYTES } from "./small-blob";
+
 // 每个公开块只有一个尾段缓存键。实例间可互相覆盖，故命中必须核对相对区间及总长。
 type Tail = { start: number; size: number };
 const byBucket = new WeakMap<R2Bucket, Map<string, Tail>>();
 const MAX_HINTS = 64;
 const tailKey = (key: Request) => `${key.url}/tail-v1`;
 
-export function cachedBody(body: ReadableStream | ArrayBuffer, size: number, contentType: string) {
+export function cachedBody(
+  body: ReadableStream | ArrayBuffer | Uint8Array,
+  size: number,
+  contentType: string,
+) {
   return new Response(body, {
     headers: {
       "Content-Type": contentType,
@@ -15,6 +22,7 @@ export function cachedBody(body: ReadableStream | ArrayBuffer, size: number, con
 }
 
 export async function warmRange(
+  ctx: ExecutionContext,
   bucket: R2Bucket,
   r2Key: string,
   cache: Cache,
@@ -24,6 +32,14 @@ export async function warmRange(
   start: number,
 ) {
   const length = size - start;
+  // 中等块回填也登记在同一张在途表里。没有跟随者时仍将原流直接交给缓存。
+  if (!start && size > MAX_SHARED_BYTES && size <= SMALL_BLOB_BYTES) {
+    const opening = openWindow(ctx, bucket, r2Key, size, null);
+    if (opening) {
+      await cache.put(key, cachedBody((await opening).body, size, contentType));
+      return;
+    }
+  }
   const object = start
     ? await bucket.get(r2Key, { range: { offset: start, length } })
     : await bucket.get(r2Key);

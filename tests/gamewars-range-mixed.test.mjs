@@ -18,9 +18,18 @@ test("短探测可以复用在途首窗或续窗，但不等待超过两倍的�
       i.toString(16).padStart(4, "0").repeat(256),
     ).join("");
     const pub = await seedPublishedWithHtml(f, { slug: "mixed-range", html });
-    const url = `https://gamewars.test/v1/games/play/${pub.pubId}/index.html`;
+    const medium = await seedPublishedWithHtml(f, {
+      slug: "medium-mixed",
+      html: html.slice(0, 131072),
+    });
     const results = [];
-    for (const offset of [0, 131072]) {
+    for (const [offset, asset] of [
+      [0, pub],
+      [131072, pub],
+      [0, medium],
+    ]) {
+      const url = `https://gamewars.test/v1/games/play/${asset.pubId}/index.html`;
+      const size = asset.bytes.byteLength;
       const gate = Promise.withResolvers();
       const started = Promise.withResolvers();
       const { ctx, drain } = makeExecCtx();
@@ -56,7 +65,7 @@ test("短探测可以复用在途首窗或续窗，但不等待超过两倍的�
         );
         assert.equal(res.status, 206);
         assert.equal(res.headers.get("Content-Length"), String(length));
-        assert.equal(res.headers.get("Content-Range"), `bytes ${start}-${end}/${html.length}`);
+        assert.equal(res.headers.get("Content-Range"), `bytes ${start}-${end}/${size}`);
         assert.equal(await res.text(), html.slice(start, end + 1));
       };
       try {
@@ -74,7 +83,7 @@ test("短探测可以复用在途首窗或续窗，但不等待超过两倍的�
         gate.resolve();
       }
       t.diagnostic(
-        `9 mixed offset=${offset}: R2 GET=${reads.length}, requested bytes=${reads.reduce((sum, r) => sum + (r?.length ?? html.length), 0)}`,
+        `9 mixed size=${size} offset=${offset}: R2 GET=${reads.length}, requested bytes=${reads.reduce((sum, r) => sum + (r?.length ?? size), 0)}`,
       );
       results.push(reads);
     }
@@ -84,6 +93,7 @@ test("短探测可以复用在途首窗或续窗，但不等待超过两倍的�
         { offset: 131072, length: 16384 },
         { offset: 131075, length: 8191 },
       ],
+      [null, { offset: 3, length: 8191 }],
     ]);
   } finally {
     await f.dispose();

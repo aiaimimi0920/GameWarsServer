@@ -5,6 +5,7 @@ import { publishedFile } from "./published-file";
 import {
   downloadRange,
   joinPrefix,
+  joinWhole,
   MIN_WARM_RANGE_BYTES,
   openPrefix,
   openWindow,
@@ -375,20 +376,17 @@ async function respondWithGameBlob(
       );
     }
   }
-  if (
-    allowEdgeBlobCache &&
-    ctx &&
-    partial &&
-    file.size > SMALL_BLOB_BYTES &&
-    !request.signal.aborted
-  ) {
-    const probe = sharedProbe(ctx, bucket, r2Key, file.size, partial);
-    if (probe) return response(await probe, edgeCache ? "MISS" : undefined);
+  if (allowEdgeBlobCache && ctx && partial && !shareable && !request.signal.aborted) {
+    const joined =
+      file.size > SMALL_BLOB_BYTES
+        ? sharedProbe(ctx, bucket, r2Key, file.size, partial)
+        : joinWhole(bucket, r2Key, file.size, partial);
+    if (joined) return response(await joined, edgeCache ? "MISS" : undefined);
   }
-  // 只有首窗能发起整块回填读取，已被首窗覆盖的请求可复用其字节。
+  // 半窗大小的探测也可加入在途首窗；只有达到完整门槛的起始请求能发起回填。
   if (
     partial &&
-    partial.length >= MIN_WARM_RANGE_BYTES &&
+    partial.length * 2 >= MIN_WARM_RANGE_BYTES &&
     partial.length <= SMALL_BLOB_BYTES &&
     file.size > MAX_SHARED_BYTES &&
     edgeCache &&
@@ -399,11 +397,18 @@ async function respondWithGameBlob(
   ) {
     const joined = joinPrefix(bucket, r2Key, file.size, partial);
     if (joined) return response(await joined, "MISS");
-    if (partial.offset === 0 && canWarm()) {
+    if (partial.offset === 0 && partial.length >= MIN_WARM_RANGE_BYTES && canWarm()) {
       warmingBlobs.add(file.sha256);
       pendingCacheBytes += file.size;
       try {
-        const prefix = await openPrefix(bucket, r2Key, file.size, partial.length, request.signal);
+        const prefix = await openPrefix(
+          ctx,
+          bucket,
+          r2Key,
+          file.size,
+          partial.length,
+          request.signal,
+        );
         const result = response(prefix.readable, "MISS");
         const put =
           prefix.cacheBody && edgeCache.put(blobCacheKey, cacheResponse(prefix.cacheBody));
@@ -440,6 +445,7 @@ async function respondWithGameBlob(
         warmingBlobs.add(file.sha256);
         pendingCacheBytes += file.size;
         const warmJob = warmRange(
+          ctx,
           bucket,
           r2Key,
           edgeCache,

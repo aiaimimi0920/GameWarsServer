@@ -16,6 +16,7 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
   const f = await fixture();
   const gate = Promise.withResolvers();
   const tail = Promise.withResolvers();
+  const middle = Promise.withResolvers();
   try {
     const worker = await hostWorker();
     const html = `AB${"x".repeat(512 * 1024 - 4)}YZ`;
@@ -31,6 +32,7 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
       async match(req) {
         const hit = await edge.cache.match(req);
         if (!hit && ++misses === 8) gate.resolve();
+        if (!hit && misses === 9) setImmediate(middle.resolve);
         return hit;
       },
     };
@@ -47,7 +49,9 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
             size: html.length,
             body: new ReadableStream({
               async start(controller) {
-                controller.enqueue(a.bytes.slice(0, length + 19));
+                controller.enqueue(a.bytes.slice(0, 1024));
+                await middle.promise;
+                controller.enqueue(a.bytes.slice(1024, length + 19));
                 await tail.promise;
                 controller.enqueue(a.bytes.slice(length + 19));
                 controller.close();
@@ -70,6 +74,8 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
         const followers = Array.from({ length: 7 }, (_, i) => load(i % 2 ? a : b));
         const first = await leader;
         assert.equal(first.status, 206);
+        // R2 已给出响应头，首窗还没收完；晚到的读者应加入已有副本。
+        followers.push(load(b));
         const cancelled = first.body.cancel();
         for (const res of await Promise.all(followers)) {
           assert.equal(res.status, 206);
@@ -80,7 +86,7 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
         await cancelled;
         assert.equal(await drain(), 0);
         t.diagnostic(
-          `8 prefix misses: R2 GET=${reads.length}, requested bytes=${reads.reduce((a, b) => a + b, 0)}`,
+          `9 prefix misses: R2 GET=${reads.length}, requested bytes=${reads.reduce((a, b) => a + b, 0)}`,
         );
         assert.deepEqual(reads, [html.length]);
         assert.equal(edge.stats().puts, 1);
@@ -96,6 +102,7 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
     );
   } finally {
     gate.resolve();
+    middle.resolve();
     tail.resolve();
     await f.dispose();
   }
