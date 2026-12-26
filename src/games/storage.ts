@@ -1,5 +1,6 @@
 import { HttpError, json } from "../http";
 import { defaultEdgeCache, ifNoneMatch, notModified } from "../traffic/cache";
+import { writeGameBlob } from "./blob-write";
 import { inspectMp4DurationMs, MAX_GAME_BLOB_BYTES, safeGamePath } from "./manifest";
 import { publishedFile } from "./published-file";
 import {
@@ -22,28 +23,6 @@ const MAX_EDGE_CACHED_BLOB_BYTES = 16 * 1024 * 1024;
 let pendingCacheBytes = 0;
 const warmingBlobs = new Set<string>();
 const SHARED_ENCODER = new TextEncoder();
-
-function exactInput(size: number): TransformStream<Uint8Array, Uint8Array> {
-  let seen = 0;
-  let tail: Uint8Array | undefined;
-  return new TransformStream({
-    transform(chunk, output) {
-      if (!chunk.byteLength) return;
-      seen += chunk.byteLength;
-      if (seen > size) throw new HttpError(400, "BLOB_SIZE_MISMATCH");
-      if (seen === size) {
-        tail = chunk.slice(-1);
-        if (chunk.byteLength > 1) output.enqueue(chunk.subarray(0, -1));
-      } else {
-        output.enqueue(chunk);
-      }
-    },
-    flush(output) {
-      if (seen !== size || !tail) throw new HttpError(400, "BLOB_SIZE_MISMATCH");
-      output.enqueue(tail);
-    },
-  });
-}
 
 async function inspectStoredMp4Duration(
   bucket: R2Bucket,
@@ -74,6 +53,7 @@ export async function uploadGameBlob(
   gameId: string,
   versionId: string,
   sha256: string,
+  ackOnly: boolean,
 ): Promise<Response> {
   if (!HEX64_RE.test(sha256)) throw new HttpError(400, "INVALID_BLOB_SHA256");
   if (request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/octet-stream") {
@@ -118,58 +98,41 @@ export async function uploadGameBlob(
 
   const hasBlobRecord = declaredFile.blob_sha === sha256;
   let durationMs: number | null = declaredFile.blob_duration_ms ?? null;
-  const deduplicated = !!(hasBlobRecord && existingObj && existingObj.size === declaredFile.size);
-
-  if (deduplicated) {
+  const deduplicated = hasBlobRecord && !!existingObj;
+  let created = false;
+  if (existingObj) {
+    if (!deduplicated && !request.body) throw new HttpError(400, "UPLOAD_BODY_REQUIRED");
     await request.body?.cancel();
+    if (existingObj.size !== declaredFile.size) throw new HttpError(409, "BLOB_STORAGE_MISMATCH");
   } else {
     if (!request.body) throw new HttpError(400, "UPLOAD_BODY_REQUIRED");
-    if (!existingObj) {
-      const fixed = new FixedLengthStream(declaredFile.size);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 180_000);
-      const piped = request.body
-        .pipeThrough(exactInput(declaredFile.size))
-        .pipeTo(fixed.writable, { signal: controller.signal })
-        .then(
-          () => true,
-          () => false,
-        );
-      try {
-        let putResult: R2Object | null = null;
-        try {
-          putResult = await bucket.put(r2Key, fixed.readable, {
-            onlyIf: new Headers({ "If-None-Match": "*" }),
-            sha256,
-            httpMetadata: { contentType: declaredFile.content_type },
-          });
-        } catch {
-          controller.abort();
-          await piped;
-          throw new HttpError(400, "BLOB_CHECKSUM_OR_SIZE_MISMATCH");
-        }
-        const ok = await piped;
-        if (putResult && !ok) {
-          await bucket.delete(r2Key).catch(() => {});
-          throw new HttpError(400, "BLOB_STREAM_INCOMPLETE");
-        }
-      } finally {
-        clearTimeout(timer);
-        controller.abort();
-        await piped;
-      }
-    } else {
-      await request.body.cancel();
-    }
+    created = await writeGameBlob(bucket, r2Key, request.body, declaredFile);
+  }
 
-    if (declaredFile.content_type === "video/mp4") {
-      try {
-        durationMs = await inspectStoredMp4Duration(bucket, r2Key, declaredFile.size);
-      } catch (error) {
-        if (!hasBlobRecord) await bucket.delete(r2Key).catch(() => {});
-        throw error;
-      }
+  if (!deduplicated && declaredFile.content_type === "video/mp4") {
+    try {
+      durationMs = await inspectStoredMp4Duration(bucket, r2Key, declaredFile.size);
+    } catch (error) {
+      if (created && !hasBlobRecord) await bucket.delete(r2Key).catch(() => {});
+      throw error;
     }
+  }
+
+  const insert = deduplicated
+    ? null
+    : db
+        .prepare(
+          `INSERT INTO game_blobs (sha256, size, content_type, duration_ms, created_at)
+           VALUES (?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING`,
+        )
+        .bind(sha256, declaredFile.size, declaredFile.content_type, durationMs, Date.now());
+  // 并发上传按本地完成量显示进度；整版完整性仍由提审时的 D1 / R2 复核保证。
+  if (ackOnly) {
+    if (insert) await insert.run();
+    return new Response(null, {
+      status: 204,
+      headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+    });
   }
 
   const missing = db
@@ -180,19 +143,9 @@ export async function uploadGameBlob(
        WHERE f.version_id = ? AND b.sha256 IS NULL`,
     )
     .bind(versionId);
-  const remaining = deduplicated
-    ? await missing.first<{ cnt: number }>()
-    : (
-        await db.batch<{ cnt: number }>([
-          db
-            .prepare(
-              `INSERT INTO game_blobs (sha256, size, content_type, duration_ms, created_at)
-           VALUES (?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING`,
-            )
-            .bind(sha256, declaredFile.size, declaredFile.content_type, durationMs, Date.now()),
-          missing,
-        ])
-      )[1]?.results[0];
+  const remaining = insert
+    ? (await db.batch<{ cnt: number }>([insert, missing]))[1]?.results[0]
+    : await missing.first<{ cnt: number }>();
   if (!remaining) throw new Error("MISSING_BLOB_COUNT");
 
   return json({
@@ -347,17 +300,13 @@ async function respondWithGameBlob(
     warmingBlobs.delete(file.sha256);
     pendingCacheBytes -= file.size;
   };
-  if (
-    shareable &&
-    edgeCache &&
-    blobCacheKey &&
-    ctx &&
-    (!partial || (!edgeBlobIgnoredRange && !request.signal.aborted))
-  ) {
-    // match 等待期间其他请求也可能刚发起回源。
-    const pending = pendingSmallBlob(bucket, file);
+  if (shareable && edgeCache && blobCacheKey && ctx && (!partial || !request.signal.aborted)) {
+    // 等待 match 时可能已有整块回源。边缘 Range 失效时只加入不超过两倍的读，不新开整块。
+    const ignored = edgeBlobIgnoredRange ? partial : null;
+    const pending = (!ignored || ignored.length * 2 >= file.size) && pendingSmallBlob(bucket, file);
     if (pending) return response(requestedBytes(await pending), "MISS");
-    const read = canWarm() && openSmallBlob(bucket, r2Key, file, !!partial);
+    const read =
+      !ignored && canWarm() && openSmallBlob(bucket, r2Key, file, partial, request.signal);
     if (read) {
       warmingBlobs.add(file.sha256);
       pendingCacheBytes += file.size;
@@ -371,7 +320,9 @@ async function respondWithGameBlob(
           }),
       );
       return response(
-        partial ? requestedBytes(await read.bytes) : (await read.streams).clientBody,
+        partial || !read.streams
+          ? requestedBytes(await read.bytes)
+          : (await read.streams).clientBody,
         "MISS",
       );
     }
@@ -421,15 +372,20 @@ async function respondWithGameBlob(
       }
     }
   }
+  // 能直接共享的小块已在上方返回。读槽满或边缘 Range 失效时也可合并精确回源；
+  // 不用回填字节预算推断读槽状态。发起者保留流，等 R2 返回后再按原规则复查预算。
   const opening =
-    allowEdgeBlobCache && ctx && file.size > MAX_SHARED_BYTES && !request.signal.aborted
+    allowEdgeBlobCache &&
+    ctx &&
+    !request.signal.aborted &&
+    (file.size > MAX_SHARED_BYTES || (shareable && request.method === "GET"))
       ? openWindow(ctx, bucket, r2Key, file.size, partial)
       : undefined;
   const object = await (opening ??
     (partial ? bucket.get(r2Key, { range: partial }) : bucket.get(r2Key)));
   if (!object) throw new HttpError(404, "NOT_FOUND");
   if (object.body instanceof ArrayBuffer || object.body instanceof Uint8Array)
-    return response(object.body, edgeCache ? "MISS" : undefined);
+    return response(object.body, edgeCache && (!shareable || range) ? "MISS" : undefined);
   if (partial) {
     // 缓存查找和并发合并不受回填阈值影响。
     if (

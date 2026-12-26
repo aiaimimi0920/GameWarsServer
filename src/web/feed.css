@@ -67,6 +67,11 @@
   margin-bottom: 6px;
 }
 
+.gf-deck[hidden],
+.gf-edge-capsule[hidden] {
+  display: none;
+}
+
 .gf-deck {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 340px;

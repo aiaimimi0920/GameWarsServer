@@ -1,10 +1,9 @@
-import { api } from "./api.client.js";
+import { api, createPrewarmScheduler, fetchFeedCard } from "./api.client.js";
 import {
   bindFeedAuthHeader,
   bindFeedGestures,
   bindFeedKeyboard,
   createFeedHeader,
-  createPrewarmScheduler,
   createSocialCard,
   readShareParams,
 } from "./feed-social.client.js";
@@ -48,8 +47,11 @@ function bootFeed() {
   let renderedItem = null;
   let renderedLoadoutKey = "";
   let pageController = null;
+  let workController = null;
   let appending = false;
-  const prewarm = createPrewarmScheduler(() => playing);
+  const prewarm = createPrewarmScheduler(
+    () => playing || document.hidden || typeof globalThis.HTMLVideoElement === "undefined",
+  );
   const getClipDeck = createClipDeckCache();
   const currentItem = () => items[gameIndex] || null;
   const currentClip = () => {
@@ -84,6 +86,8 @@ function bootFeed() {
   );
 
   const deck = node("div", "", "gf-deck");
+  // 首张卡片就绪前不展示无法响应点击的开玩按钮。
+  deck.hidden = true;
   const viewport = Object.assign(node("div", "", "gf-viewport"), { id: "store-game-viewport" });
   const video = Object.assign(document.createElement("video"), {
     className: "gf-video",
@@ -133,24 +137,28 @@ function bootFeed() {
     status: setStatus,
     getCurrentClip: currentClip,
     onSelectPublication: async (pubId) => {
-      const idx = items.findIndex((it) => it.publicationId === pubId);
-      if (idx >= 0) {
-        destroyActiveGame();
-        gameIndex = idx;
-        clipIndex = items[idx]?.overviewClip ? 1 : 0;
-        paintCurrentCard();
-        return;
+      cancelWork();
+      if (playing) return;
+      let idx = items.findIndex((it) => it.publicationId === pubId);
+      if (idx < 0) {
+        workController = new AbortController();
+        const { signal } = workController;
+        try {
+          const work = await fetchFeedCard(pubId, signal);
+          if (signal.aborted || playing) return;
+          items = [work, ...items];
+          idx = 0;
+        } catch (err) {
+          if (!signal.aborted) setStatus(`切换作品失败：${err.message}`, "error");
+          return;
+        } finally {
+          if (workController?.signal === signal) workController = null;
+        }
       }
-      try {
-        const work = await api(`/v1/games/feed/${encodeURIComponent(pubId)}`, { publicRead: true });
-        destroyActiveGame();
-        items = [work, ...items];
-        gameIndex = 0;
-        clipIndex = work.overviewClip ? 1 : 0;
-        paintCurrentCard();
-      } catch (err) {
-        setStatus(`切换作品失败：${err.message}`, "error");
-      }
+      destroyActiveGame();
+      gameIndex = idx;
+      clipIndex = items[idx]?.overviewClip ? 1 : 0;
+      paintCurrentCard();
     },
   });
 
@@ -198,7 +206,14 @@ function bootFeed() {
     video.load();
   }
 
+  // 作者作品详情可能比下一次切卡或开玩更晚返回，不能打断新的游戏会话。
+  function cancelWork() {
+    workController?.abort();
+    workController = null;
+  }
+
   function destroyActiveGame() {
+    cancelWork();
     playing = false;
     capsuleExpanded = false;
     if (viewport.dataset) {
@@ -247,6 +262,7 @@ function bootFeed() {
         pill.type = "button";
         pill.addEventListener("click", () => {
           if (playing || idx === clipIndex) return;
+          cancelWork();
           clipIndex = idx;
           paintCurrentCard();
         });
@@ -276,14 +292,20 @@ function bootFeed() {
     nextGameBtn.disabled = gameIndex + 1 >= items.length && !nextAfter;
 
     railView.paint(item, clip);
-    void socialCard.syncPublication(item.publicationId);
-
-    if (!playing) {
+    if (!playing && !document.hidden) {
+      void socialCard.syncPublication(item.publicationId);
       if (video.getAttribute?.("src") !== clip.clipUrl) video.setAttribute("src", clip.clipUrl);
       video.play?.().catch(() => {});
       prewarm.schedule(item, clip, items[gameIndex + 1] || null);
     }
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      prewarm.stop();
+      releaseVideo();
+    } else if (!playing && currentItem()) paintCurrentCard();
+  });
 
   function launchGame(mode) {
     const item = currentItem();
@@ -342,6 +364,7 @@ function bootFeed() {
     if (playing || !item) return;
     const target = clipIndex + delta;
     if (target >= 0 && target < getClipDeck(item).length) {
+      cancelWork();
       clipIndex = target;
       paintCurrentCard();
     }
@@ -368,13 +391,18 @@ function bootFeed() {
   async function stepGame(delta) {
     const target = gameIndex + delta;
     if (target < 0) return;
+    cancelWork();
     if (target >= items.length && nextAfter) {
       if (appending) return;
       const current = pageController;
       appending = true;
       try {
         await fetchCardPage(nextAfter);
-        if (current !== pageController || target !== gameIndex + delta || playing) return;
+        if (current !== pageController || playing) return;
+        if (target !== gameIndex + delta || target >= items.length) {
+          paintCurrentCard();
+          return;
+        }
       } catch (err) {
         if (!current.signal.aborted) setStatus(`加载下一页失败：${err.message}`, "error");
         return;
@@ -415,7 +443,8 @@ function bootFeed() {
       gameIndex = 0;
       clipIndex = items[0]?.overviewClip ? 1 : 0;
     }
-    paintCurrentCard();
+    // 追加页由 stepGame 一次性切到目标卡，避免先播放并预热即将离开的旧卡。
+    if (!after) paintCurrentCard();
     if (personal) {
       setStatus(`已加载 ${items.length} 款个人互动游戏。`);
       return;
@@ -439,11 +468,7 @@ function bootFeed() {
       feedHeader.setShareActive(!!share && !share.invalid);
       if (share) {
         if (share.invalid) throw new Error("游戏分享链接格式无效");
-        const shared = await api(`/v1/games/feed/${encodeURIComponent(share.publication)}`, {
-          publicRead: true,
-          reload,
-          signal,
-        });
+        const shared = await fetchFeedCard(share.publication, signal, reload);
         if (signal.aborted) return;
         const idx = buildClipDeck(shared).findIndex((clip) =>
           share.slice === "~overview"
@@ -483,7 +508,7 @@ function bootFeed() {
       const item = currentItem();
       if (!item) return;
       railView.syncSaveHint();
-      void socialCard.syncPublication(item.publicationId);
+      if (!document.hidden) void socialCard.syncPublication(item.publicationId);
     },
     resetIdentity() {
       destroyActiveGame();

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { api, setCredential, setSession, stopRequests } from "../src/web/api.client.js";
+import {
+  api,
+  fetchFeedCard,
+  setCredential,
+  setSession,
+  stopRequests,
+} from "../src/web/api.client.js";
 import { fixture } from "./fixture.mjs";
 import {
   makeExecCtx,
@@ -253,9 +259,9 @@ test("公开首屏与身份恢复不互相取消，切换账号及显式停止�
   const original = globalThis.fetch;
   const url = "/v1/games/feed?limit=10&view=cards";
   const requests = [];
-  globalThis.fetch = (_path, options) => {
+  globalThis.fetch = (path, options) => {
     const gate = Promise.withResolvers();
-    requests.push({ options, finish: () => gate.resolve(Response.json({ items: [] })) });
+    requests.push({ path, options, finish: () => gate.resolve(Response.json({ items: [] })) });
     return gate.promise;
   };
   try {
@@ -279,6 +285,22 @@ test("公开首屏与身份恢复不互相取消，切换账号及显式停止�
     assert.equal(personal.options.signal.aborted, true);
     personal.finish();
     await assert.rejects(privatePage, { name: "AbortError" });
+    const id = "a".repeat(36);
+    const controller = new AbortController();
+    const detail = fetchFeedCard(id, controller.signal, true);
+    const request = requests.at(-1);
+    assert.equal(request.path, `/v1/games/feed/${id}?view=cards`);
+    assert.equal(request.options.credentials, "omit");
+    assert.deepEqual(request.options.headers, {});
+    assert.equal(request.options.cache, "no-cache");
+    controller.abort();
+    assert.equal(request.options.signal.aborted, true);
+    request.finish();
+    await assert.rejects(detail, { name: "AbortError" });
+    await assert.rejects(
+      api(`/v1/games/feed/${id}/social?view=cards`, { publicRead: true }),
+      /INVALID_PUBLIC_API_PATH/,
+    );
     const publicPage = api(url, { publicRead: true });
     stopRequests();
     requests.at(-1).finish();
@@ -343,11 +365,16 @@ test("512 文件作品：卡片 SQL 不访问文件表，个人列表单次查�
     assert.equal(rows.results.length, 512);
     assert.deepEqual(expected.items[0].files, rows.results);
     assert.ok(Buffer.byteLength(manifest) < Buffer.byteLength(JSON.stringify(rows.results)) * 0.85);
-    const detail = await worker.fetch(
-      new Request(`https://gamewars.test/v1/games/feed/${pubId}`),
-      env,
-    );
-    assert.deepEqual(await detail.json(), expected.items[0]);
+    const detailUrl = `https://gamewars.test/v1/games/feed/${pubId}`;
+    const detailRows = async () => {
+      const sql = stats.prepareSql.find((s) => s.includes("FROM game_publications p"));
+      return (await f.db.prepare(sql).bind(pubId).all()).meta.rows_read;
+    };
+    stats.prepareSql.length = 0;
+    const detail = await worker.fetch(new Request(detailUrl), env);
+    const detailJson = await detail.text();
+    assert.deepEqual(JSON.parse(detailJson), expected.items[0]);
+    const fullRows = await detailRows();
     const etag = response.headers.get("etag");
     assert.ok(etag);
     const recheck = await worker.fetch(
@@ -357,6 +384,45 @@ test("512 文件作品：卡片 SQL 不访问文件表，个人列表单次查�
     assert.equal(recheck.status, 304);
     assert.equal(await recheck.text(), "");
     delete expected.items[0].files;
+    stats.prepareSql.length = 0;
+    const cardUrl = `${detailUrl}?view=cards`;
+    const card = await worker.fetch(
+      new Request(cardUrl, {
+        headers: { "If-None-Match": detail.headers.get("etag") },
+      }),
+      env,
+    );
+    assert.equal(card.status, 200);
+    const cardJson = await card.text();
+    assert.deepEqual(JSON.parse(cardJson), expected.items[0]);
+    assert.ok(!stats.prepareSql.some((sql) => sql.includes("game_version_files")));
+    const cardRows = await detailRows();
+    t.diagnostic(
+      `detail bytes: ${Buffer.byteLength(detailJson)} -> ${Buffer.byteLength(cardJson)}, rows_read: ${fullRows} -> ${cardRows}`,
+    );
+    assert.ok(cardRows < 20 && fullRows >= cardRows + 512);
+    assert.ok(Buffer.byteLength(cardJson) < Buffer.byteLength(detailJson) / 10);
+    const cardTag = card.headers.get("etag");
+    assert.ok(cardTag);
+    const unchanged = await worker.fetch(
+      new Request(cardUrl, { headers: { "If-None-Match": cardTag } }),
+      env,
+    );
+    assert.equal(unchanged.status, 304);
+    const head = await worker.fetch(new Request(cardUrl, { method: "HEAD" }), env);
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get("etag"), cardTag);
+    assert.equal(await head.text(), "");
+    for (const query of [
+      "view=",
+      "view=bad",
+      "view=cards&view=cards",
+      "view=ca%72ds",
+      "view=cards&x=1",
+    ]) {
+      const invalid = await worker.fetch(new Request(`${detailUrl}?${query}`), env);
+      assert.equal(invalid.status, 400);
+    }
     const auth = { authorization: `Bearer ${await f.token("user:player")}` };
     for (const [url, headers] of [
       [fullUrl, {}],

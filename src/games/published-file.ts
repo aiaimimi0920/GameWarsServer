@@ -56,7 +56,11 @@ export async function publishedFile(
       .bind(pubId)
       .first<Binding>();
     if (!current?.available || current.version_id !== hint.versionId) {
-      if (cache.get(key) === cached) cache.delete(key);
+      // 同一旧版的所有路径都已失效。只在换版/下架时扫描有界提示表，保留并发写入的新版。
+      const prefix = `${pubId}/`;
+      for (const [name, entry] of cache) {
+        if (entry.versionId === hint.versionId && name.startsWith(prefix)) cache.delete(name);
+      }
       forgetManifest(db, pubId, hint.versionId);
     }
     requireCurrent(current);

@@ -4,6 +4,88 @@ import { fixture } from "./fixture.mjs";
 import { wrapDb } from "./perf-harness.mjs";
 import { hostWorker } from "./worker-fixture.mjs";
 
+test("已同步存档按账号、槽位、版本和摘要协商，命中不读取 R2", async () => {
+  const f = await fixture();
+  try {
+    const game = await f.request("POST", "/v1/games", {
+      slug: "conditional-save",
+      title: "条件读档",
+      summary: "跨端刷新",
+      orientation: "landscape",
+      controls: ["touch"],
+    });
+    assert.equal(game.status, 201);
+    const path = `/v1/me/games/${game.body.id}/saves/progress`;
+    const data = { progress: "z".repeat(500000) };
+    const ack = await f.request("PUT", path, { expectedRevision: 0, data });
+    assert.equal(ack.status, 200);
+    const hint = `1:${ack.body.sha256}`;
+    const headers = { "X-GameWars-Known-Save": hint };
+    const token = await f.token();
+    const worker = await hostWorker();
+    const { db, stats } = wrapDb(f.db);
+    let reads = 0;
+    const env = {
+      ...f.env,
+      DB: db,
+      OBJECTS: {
+        get(...args) {
+          reads++;
+          return f.bucket.get(...args);
+        },
+      },
+    };
+    const get = (known) =>
+      worker.fetch(
+        new Request(`https://gamewars.test${path}`, {
+          headers: { authorization: `Bearer ${token}`, "X-GameWars-Known-Save": known },
+        }),
+        env,
+      );
+    const hit = await get(hint);
+    assert.equal(hit.status, 204);
+    assert.equal(hit.body, null);
+    assert.equal(hit.headers.get("cache-control"), "private, no-store");
+    assert.equal(stats.prepareSql.filter((sql) => sql.includes("FROM game_saves")).length, 1);
+    assert.equal(reads, 0);
+    for (const bad of [
+      "",
+      `0:${ack.body.sha256}`,
+      `9007199254740992:${ack.body.sha256}`,
+      `${hint},${hint}`,
+      "1:bad",
+    ]) {
+      const result = await get(bad);
+      assert.equal(result.status, 400);
+      assert.equal((await result.json()).error, "INVALID_SAVE_HINT");
+    }
+    assert.equal(reads, 0);
+    for (const miss of [`2:${ack.body.sha256}`, `1:${"0".repeat(64)}`]) {
+      const result = await get(miss);
+      assert.equal(result.status, 200);
+      assert.deepEqual((await result.json()).data, data);
+    }
+    assert.equal(reads, 2);
+    assert.equal((await f.request("GET", path, undefined, { headers })).status, 204);
+    assert.equal((await f.request("GET", path, undefined, { headers, token: null })).status, 401);
+    for (const [route, principal] of [
+      [path, "user:bob"],
+      [`${path}2`, "user:alice"],
+    ]) {
+      const absent = await f.request("GET", route, undefined, { headers, principal });
+      assert.equal(absent.status, 200);
+      assert.equal(absent.body.revision, 0);
+    }
+    const next = await f.request("PUT", path, { expectedRevision: 1, data: { score: 42 } });
+    assert.equal(next.status, 200);
+    const changed = await f.request("GET", path, undefined, { headers });
+    assert.equal(changed.body.revision, 2);
+    assert.deepEqual(changed.body.data, { score: 42 });
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("跨五端 CAS 云存档读写、冲突拦截与并发写保护唯一赢家 R2 对象", {
   timeout: 15000,
 }, async () => {

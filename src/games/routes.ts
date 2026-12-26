@@ -33,6 +33,12 @@ export interface GameEnv extends ReviewConfig, TrafficCacheEnv {
   OBJECTS: R2Bucket;
 }
 
+function uploadView(url: URL, view: "upload" | "ack"): boolean {
+  if (!url.search) return false;
+  if (url.search !== `?view=${view}`) throw new HttpError(400, "INVALID_QUERY");
+  return true;
+}
+
 export async function publicGameRoutes(
   request: Request,
   env: GameEnv,
@@ -49,8 +55,14 @@ export async function publicGameRoutes(
   if (feedMatch) {
     const pubId = feedMatch[1] ?? "";
     if (!uuid.test(pubId)) throw new HttpError(404, "NOT_FOUND");
-    if (url.search) throw new HttpError(400, "INVALID_QUERY");
-    return withPublicEdgeCache(request, publicTtl, () => getPublicGameFeedItem(env.DB, pubId), ctx);
+    const cards = url.search === "?view=cards";
+    if (url.search && !cards) throw new HttpError(400, "INVALID_QUERY");
+    return withPublicEdgeCache(
+      request,
+      publicTtl,
+      () => getPublicGameFeedItem(env.DB, pubId, cards),
+      ctx,
+    );
   }
 
   const playMatch = /^\/v1\/games\/play\/([0-9a-f-]{36})\/(.+)$/.exec(url.pathname);
@@ -99,7 +111,16 @@ export async function authenticatedGameRoutes(
     const gameId = saveSlotMatch[1] ?? "";
     const slot = decodeURIComponent(saveSlotMatch[2] ?? "");
     if (!uuid.test(gameId)) throw new HttpError(404, "NOT_FOUND");
-    if (method === "GET") return getGameSave(env.DB, env.OBJECTS, principal, gameId, slot);
+    if (method === "GET") {
+      return getGameSave(
+        env.DB,
+        env.OBJECTS,
+        principal,
+        gameId,
+        slot,
+        request.headers.get("X-GameWars-Known-Save"),
+      );
+    }
     if (method === "PUT") {
       return putGameSave(request, env.DB, env.OBJECTS, principal, gameId, slot, ctx);
     }
@@ -126,6 +147,7 @@ export async function authenticatedGameRoutes(
     if (!uuid.test(gameId)) throw new HttpError(404, "NOT_FOUND");
     if (method === "GET") return listOwnerGameVersions(env.DB, gameId, principal);
     if (method === "POST") {
+      const compact = uploadView(url, "upload");
       const body = await readJson(request, 256 * 1024);
       exactFields(body, ["label", "gameRevision", "manifest", "files"]);
       const bundle = validateGameBundleInput(body.manifest, body.files);
@@ -138,6 +160,7 @@ export async function authenticatedGameRoutes(
         parseGameLabel(body.label),
         revision(body.gameRevision),
         bundle,
+        compact,
       );
     }
   }
@@ -151,7 +174,8 @@ export async function authenticatedGameRoutes(
     const verId = blobPutMatch[2] ?? "";
     const sha = blobPutMatch[3] ?? "";
     if (!uuid.test(gameId) || !uuid.test(verId)) throw new HttpError(404, "NOT_FOUND");
-    return uploadGameBlob(request, env.DB, env.OBJECTS, principal, gameId, verId, sha);
+    const ackOnly = uploadView(url, "ack");
+    return uploadGameBlob(request, env.DB, env.OBJECTS, principal, gameId, verId, sha, ackOnly);
   }
 
   const submitMatch = /^\/v1\/games\/([0-9a-f-]{36})\/versions\/([0-9a-f-]{36})\/submit$/.exec(
@@ -161,6 +185,7 @@ export async function authenticatedGameRoutes(
     const gameId = submitMatch[1] ?? "";
     const verId = submitMatch[2] ?? "";
     if (!uuid.test(gameId) || !uuid.test(verId)) throw new HttpError(404, "NOT_FOUND");
+    const compact = uploadView(url, "upload");
     const body = await readJson(request);
     exactFields(body, ["revision"]);
     return submitGameVersion(
@@ -172,6 +197,7 @@ export async function authenticatedGameRoutes(
       gameId,
       verId,
       revision(body.revision),
+      compact,
     );
   }
 

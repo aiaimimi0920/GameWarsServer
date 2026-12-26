@@ -191,6 +191,21 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
     assert.equal(ver.status, 201);
     const verId = ver.body.id;
     assert.equal(ver.body.missingBlobs.length, bundle.bySha.size);
+    assert.deepEqual(
+      ver.body.climaxSlices,
+      bundle.manifest.climaxSlices.map((slice) => {
+        const paths = new Set([
+          bundle.manifest.entry,
+          ...bundle.manifest.bootFiles,
+          slice.presetPath,
+          ...slice.preloadFiles,
+        ]);
+        const preloadBytes = bundle.files
+          .filter((file) => paths.has(file.path))
+          .reduce((sum, file) => sum + file.size, 0);
+        return { ...slice, preloadBytes };
+      }),
+    );
 
     for (const [hash, bytes] of bundle.bySha) {
       const uploaded = await putBlob(f, gameId, verId, hash, bytes);
@@ -324,6 +339,13 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
       headers: { "if-none-match": itemEtag },
     });
     assert.equal(item304.status, 304);
+    const getCard = () =>
+      f.request("GET", `/v1/games/feed/${pubId}?view=cards`, undefined, { token: null });
+    const firstCard = await getCard();
+    assert.equal(firstCard.status, 200);
+    assert.equal(firstCard.body.label, itemRes.body.label);
+    assert.ok(!("files" in firstCard.body));
+    assert.equal((await getCard()).headers.get("x-traffic-cache"), "HIT");
 
     const socRes = await f.request("GET", `/v1/games/feed/${pubId}/social`, undefined, {
       token: null,
@@ -427,12 +449,17 @@ test("分片游戏完整闭环：去重上传、爽点全覆盖审核、沙箱 C
     });
     assert.equal(hitAfterV2.status, 200);
     assert.equal(hitAfterV2.headers.get("x-traffic-cache"), "HIT");
+    const updatedCard = await getCard();
+    assert.equal(updatedCard.headers.get("x-traffic-cache"), "MISS");
+    assert.equal(updatedCard.body.label, "v2.0.0");
+    assert.equal((await getCard()).headers.get("x-traffic-cache"), "HIT");
 
     // 再次下架后边缘缓存与回源同步失效
     const unlistedV2 = await f.request("POST", `/v1/game-publications/${pubId}/unlist`, {
       revision: v2Published.body.revision,
     });
     assert.equal(unlistedV2.status, 200);
+    assert.equal((await getCard()).status, 404);
     assert.equal(
       (await f.request("GET", `/v1/games/feed/${pubId}`, undefined, { token: null })).status,
       404,

@@ -1,5 +1,4 @@
 import { openWindow, SMALL_BLOB_BYTES } from "./range";
-import { MAX_SHARED_BYTES } from "./small-blob";
 
 // 每个公开块只有一个尾段缓存键。实例间可互相覆盖，故命中必须核对相对区间及总长。
 type Tail = { start: number; size: number };
@@ -32,8 +31,8 @@ export async function warmRange(
   start: number,
 ) {
   const length = size - start;
-  // 中等块回填也登记在同一张在途表里。没有跟随者时仍将原流直接交给缓存。
-  if (!start && size > MAX_SHARED_BYTES && size <= SMALL_BLOB_BYTES) {
+  // 包括探测期间预算刚恢复的小块。整块回填共用在途窗口名额，单读者仍直接交付原流。
+  if (!start && size <= SMALL_BLOB_BYTES) {
     const opening = openWindow(ctx, bucket, r2Key, size, null);
     if (opening) {
       await cache.put(key, cachedBody((await opening).body, size, contentType));

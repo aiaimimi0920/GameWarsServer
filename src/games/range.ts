@@ -212,15 +212,26 @@ export function sharedProbe(
   return bytes;
 }
 
-// 大文件续窗与中等文件的整块、局部读取共用预算，最多 16 个 256 KiB 副本。
+// 大文件精确窗口、中等文件与无法回填的小文件共用预算，最多 16 个 256 KiB 副本。
 const pendingWindows = new Map<string, Opening>();
 const MAX_WINDOWS = 16;
 
+function wholeWindow(bucket: R2Bucket, key: string, size: number) {
+  if (!pendingWindows.size || size > SMALL_BLOB_BYTES) return;
+  const pending = pendingWindows.get(`${key}:${size}:0:${size}`);
+  if (pending?.bucket === bucket) return pending;
+}
+
+// 仅交接已校验长度的字节，不转交原流，也不为查询新开窗口。
+export function pendingWholeBytes(bucket: R2Bucket, key: string, size: number) {
+  return wholeWindow(bucket, key, size)?.join();
+}
+
 // 中等文件的整块与局部请求可能交错到达。只加入已开始的整块，短探测仍独立读取。
 export function joinWhole(bucket: R2Bucket, key: string, size: number, range: WindowRange) {
-  if (!pendingWindows.size || size > SMALL_BLOB_BYTES || range.length * 2 < size) return;
-  const pending = pendingWindows.get(`${key}:${size}:0:${size}`);
-  if (pending?.bucket === bucket && covers(pending, range)) {
+  if (range.length * 2 < size) return;
+  const pending = wholeWindow(bucket, key, size);
+  if (pending && covers(pending, range)) {
     // 同时被首窗和整读覆盖时，首窗收完就能交付，不必等尾段。
     return joinPrefix(bucket, key, size, range) ?? joinWindow(pending, range);
   }
@@ -255,9 +266,8 @@ export function openWindow(
   size: number,
   partial: WindowRange | null,
 ) {
-  // 大文件首窗和短探测走独立通道。中等块的局部读取保留发起者的流和整块回填。
-  if (size > SMALL_BLOB_BYTES && (!partial?.offset || partial.length < MIN_WARM_RANGE_BYTES))
-    return;
+  // 首窗优先走整块回填；不能发起或加入回填时，偏移 0 的精确读取也能彼此合并。
+  if (size > SMALL_BLOB_BYTES && (!partial || partial.length < MIN_WARM_RANGE_BYTES)) return;
   const range = partial ?? { offset: 0, length: size };
   if (range.length > SMALL_BLOB_BYTES) return;
   const id = `${key}:${size}:${range.offset}:${range.length}`;

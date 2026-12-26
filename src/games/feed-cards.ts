@@ -1,0 +1,170 @@
+import { type ManifestSnapshot, MIN_REUSED_FILES, manifestFields } from "./feed-manifests";
+
+export interface FeedRow {
+  publication_id: string;
+  game_id: string;
+  version_id: string;
+  slug: string;
+  label: string;
+  title: string;
+  summary: string;
+  orientation: string;
+  controls_json: string;
+  entry_path: string;
+  total_bytes: number;
+  file_count: number;
+  boot_files_json: string;
+  overview_clip_json: string | null;
+  slices_json: string;
+  files_json?: string | null;
+  published_at: number;
+}
+
+// 仅 D1 与 Worker 之间使用 slicesSql 的定长行。公开正文的键序参与强 ETag，审核详情不带播放地址。
+type SliceRow = [string, string, string[], string, number, string[], number, string];
+
+export function decodeSlices(raw: string, basePlay?: string) {
+  return (JSON.parse(raw) as SliceRow[]).map(
+    ([id, title, loadoutTags, clipPath, durationMs, preloadFiles, preloadBytes, presetPath]) => {
+      const slice = {
+        id,
+        title,
+        loadoutTags,
+        clipPath,
+        durationMs,
+        preloadFiles,
+        preloadBytes,
+        presetPath,
+      };
+      if (basePlay === undefined) return slice;
+      return {
+        ...slice,
+        clipUrl: `${basePlay}/${clipPath}`,
+        presetUrl: `${basePlay}/${presetPath}`,
+      };
+    },
+  );
+}
+
+export function mapFeedRow(row: FeedRow, snapshot?: ManifestSnapshot) {
+  const pubId = row.publication_id;
+  const basePlay = `/v1/games/play/${pubId}`;
+  const overview = row.overview_clip_json ? JSON.parse(row.overview_clip_json) : null;
+  const slices = decodeSlices(row.slices_json, basePlay);
+  return {
+    publicationId: pubId,
+    gameId: row.game_id,
+    versionId: row.version_id,
+    slug: row.slug,
+    label: row.label,
+    title: row.title,
+    summary: row.summary,
+    orientation: row.orientation,
+    controls: JSON.parse(row.controls_json),
+    entryPath: row.entry_path,
+    entryUrl: `${basePlay}/${row.entry_path}`,
+    totalBytes: row.total_bytes,
+    fileCount: row.file_count,
+    bootFiles: JSON.parse(row.boot_files_json),
+    overviewClip: overview
+      ? { ...overview, clipUrl: `${basePlay}/${String(overview.clipPath)}` }
+      : null,
+    climaxSlices: slices,
+    defaultSliceId: String(slices[0]?.id ?? ""),
+    ...manifestFields(row, snapshot),
+    publishedAt: row.published_at,
+  };
+}
+
+interface CardInput {
+  fields: Record<string, string | number | null>;
+  smallFiles: string | undefined;
+  item: ReturnType<typeof mapFeedRow>;
+}
+
+function sameFields(current: CardInput["fields"], old: CardInput["fields"]) {
+  const keys = Object.keys(current);
+  return keys.length === Object.keys(old).length && keys.every((key) => current[key] === old[key]);
+}
+
+// 只向 D1 回传能抵消绑定开销的重复原文，每列至多一份；短字段和各不相同的游戏不加参数。
+function repeatedField(
+  inputs: ReadonlyMap<string, CardInput>,
+  key: "boot_files_json" | "slices_json",
+) {
+  if (inputs.size < 3) return;
+  const counts = new Map<string, number>();
+  let best: string | undefined;
+  let saved = 0;
+  for (const { fields } of inputs.values()) {
+    const value = fields[key];
+    if (typeof value !== "string" || value.length < 512 || value.length > 16 * 1024) continue;
+    const count = (counts.get(value) ?? 0) + 1;
+    counts.set(value, count);
+    if (count >= 3 && (count - 1) * value.length > saved) {
+      best = value;
+      saved = (count - 1) * value.length;
+    }
+  }
+  return best;
+}
+
+export function cardTemplates(inputs: ReadonlyMap<string, CardInput>) {
+  return {
+    boot: repeatedField(inputs, "boot_files_json"),
+    slices: repeatedField(inputs, "slices_json"),
+  };
+}
+
+export type PageRow = Omit<FeedRow, "boot_files_json" | "slices_json"> & {
+  page_size: number;
+  boot_files_json: string | null;
+  slices_json: string | null;
+};
+
+function completeCard(row: PageRow): row is FeedRow & { page_size: number } {
+  return typeof row.boot_files_json === "string" && typeof row.slices_json === "string";
+}
+
+export function restoreCard(row: PageRow, templates?: ReturnType<typeof cardTemplates>) {
+  if (completeCard(row)) return row;
+  // 两个原值都非 SQL NULL；NULLIF 命中时只能用发起本次异步查询时的绑定值还原。
+  const boot = row.boot_files_json === null ? templates?.boot : row.boot_files_json;
+  const slices = row.slices_json === null ? templates?.slices : row.slices_json;
+  if (boot === undefined || slices === undefined) throw new Error("MISSING_FEED_CARD_TEMPLATE");
+  return { ...row, boot_files_json: boot, slices_json: slices };
+}
+
+// 仅保留最近已编码首屏的输入，不持有大清单的 D1 原文或对更早一代的引用。
+export function nativeCards(previous?: {
+  inputs: ReadonlyMap<string, CardInput>;
+  templates: ReturnType<typeof cardTemplates>;
+}) {
+  const inputs = new Map<string, CardInput>();
+  function mapRow(row: FeedRow & { page_size: number }, snapshot?: ManifestSnapshot) {
+    const { files_json, page_size: _size, ...fields } = row;
+    const old = previous?.inputs.get(row.publication_id);
+    // SQL 返回 NULL 仅代表命中本次查询捕获的文件快照，它可能与编码页来自不同代。
+    if (
+      old &&
+      (files_json === null
+        ? old.item.files && snapshot?.get(row.publication_id)?.files === old.item.files
+        : files_json !== undefined && files_json === old.smallFiles) &&
+      sameFields(fields, old.fields)
+    ) {
+      inputs.set(row.publication_id, old);
+      return old.item;
+    }
+    const item = mapFeedRow(row, snapshot);
+    const smallFiles = row.file_count < MIN_REUSED_FILES ? (files_json ?? undefined) : undefined;
+    const units = Object.values(fields).reduce<number>(
+      (n, v) => n + (typeof v === "string" ? v.length : 0),
+      smallFiles?.length ?? 0,
+    );
+    if (units <= 64 * 1024) inputs.set(row.publication_id, { fields, smallFiles, item });
+    return item;
+  }
+  return { inputs, mapRow, templates: previous?.templates };
+}
+
+export type NativeCards = ReturnType<typeof nativeCards>;

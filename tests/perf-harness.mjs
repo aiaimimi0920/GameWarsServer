@@ -79,6 +79,32 @@ export function makeExecCtx() {
   };
 }
 
+// 等每个请求独立完成发布校验再放行回源，不依赖跟随者是否访问 Cache API。
+export function afterPublicationChecks(db, count, done) {
+  let checked = 0;
+  return {
+    get checks() {
+      return checked;
+    },
+    prepare(sql) {
+      const stmt = db.prepare(sql);
+      if (!sql.includes("FROM game_publications p")) return stmt;
+      return {
+        bind(...args) {
+          const bound = stmt.bind(...args);
+          return {
+            async first(...cols) {
+              const row = await bound.first(...cols);
+              if (++checked === count) setImmediate(done);
+              return row;
+            },
+          };
+        },
+      };
+    },
+  };
+}
+
 export function wrapDb(db, interceptAll) {
   const stats = { prepareSql: [], batchCalls: 0 };
   const proxy = {

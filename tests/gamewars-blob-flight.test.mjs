@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fixture } from "./fixture.mjs";
 import {
+  afterPublicationChecks,
   makeExecCtx,
   makeMemoryEdgeCache,
   seedPublishedWithHtml,
@@ -173,29 +174,6 @@ test("首窗不串桶、不串区间，共享的 404 不残留", { timeout: 1500
     await f.dispose();
   }
 });
-
-// 等每个请求独立完成发布校验再放行回源，不依赖跟随者是否访问 Cache API。
-function afterPublicationChecks(db, count, done) {
-  let checked = 0;
-  return {
-    prepare(sql) {
-      const stmt = db.prepare(sql);
-      if (!sql.includes("FROM game_publications p")) return stmt;
-      return {
-        bind(...args) {
-          const bound = stmt.bind(...args);
-          return {
-            async first(...cols) {
-              const row = await bound.first(...cols);
-              if (++checked === count) setImmediate(done);
-              return row;
-            },
-          };
-        },
-      };
-    },
-  };
-}
 
 test("跨发布小块冷读只回源一次，保留各自状态与下架检查", { timeout: 15000 }, async (t) => {
   const f = await fixture();

@@ -8,7 +8,7 @@ import {
   type ValidatedGameBundle,
 } from "./manifest";
 import type { ReviewConfig } from "./policy";
-import { getGameVersionDetail, isMissingGamesTable } from "./records";
+import { getGameUploadReceipt, getGameVersionDetail, isMissingGamesTable } from "./records";
 
 export interface Receipt {
   fingerprint: string;
@@ -138,16 +138,20 @@ export async function createGameVersion(
   label: string,
   gameRevision: number,
   bundle: ValidatedGameBundle,
+  compact: boolean,
 ): Promise<Response> {
   validateIdempotencyKey(key);
-  let game: { id: string; slug: string; revision: number } | null;
+  type OwnerRow = { slug: string } & (Receipt | { fingerprint: null });
+  let game: OwnerRow | null;
   try {
     game = await db
       .prepare(
-        "SELECT id, slug, revision FROM games WHERE id = ? AND owner = ? AND state = 'active'",
+        `SELECT g.slug, r.fingerprint, r.status, r.response FROM games g
+         LEFT JOIN mutation_requests r ON r.principal = g.owner AND r.request_key = ?
+         WHERE g.id = ? AND g.owner = ? AND g.state = 'active'`,
       )
-      .bind(gameId, principal)
-      .first<{ id: string; slug: string; revision: number }>();
+      .bind(key, gameId, principal)
+      .first<OwnerRow>();
   } catch (error) {
     if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
     throw error;
@@ -162,6 +166,16 @@ export async function createGameVersion(
     manifest: bundle.manifestJson,
     files: bundle.files,
   });
+  const respond = (receipt: Receipt) => {
+    if (receipt.fingerprint !== fingerprint) throw new HttpError(409, "IDEMPOTENCY_CONFLICT");
+    const parsed = JSON.parse(receipt.response) as { versionId?: string; error?: string };
+    if (receipt.status !== 201 || !parsed.versionId) return json(parsed, receipt.status);
+    if (compact) return getGameUploadReceipt(db, gameId, parsed.versionId, principal, 201);
+    return getGameVersionDetail(db, config, parsed.versionId, principal, 201);
+  };
+  // 仅复用已提交的回执，仍重查缺块。并发首写都未命中时，仍由下方原子批次裁决。
+  if (game.fingerprint !== null) return respond(game);
+
   const operation = crypto.randomUUID();
   const versionId = crypto.randomUUID();
   const now = Date.now();
@@ -293,13 +307,7 @@ export async function createGameVersion(
   const results = await db.batch<Receipt>(statements);
   const receipt = results.at(-1)?.results[0];
   if (!receipt) throw new Error("MISSING_MUTATION_RECEIPT");
-  if (receipt.fingerprint !== fingerprint) throw new HttpError(409, "IDEMPOTENCY_CONFLICT");
-  const parsed = JSON.parse(receipt.response) as { versionId?: string; error?: string };
-  if (receipt.status !== 201 || !parsed.versionId) {
-    return json(parsed, receipt.status);
-  }
-  const detail = await getGameVersionDetail(db, config, parsed.versionId, principal);
-  return json(await detail.json(), 201);
+  return respond(receipt);
 }
 
 export async function submitGameVersion(
@@ -311,6 +319,7 @@ export async function submitGameVersion(
   gameId: string,
   versionId: string,
   expectedRevision: number,
+  compact: boolean,
 ): Promise<Response> {
   validateIdempotencyKey(key);
   const [verBatch, filesBatch, slicesBatch] = await db.batch([
@@ -354,10 +363,12 @@ export async function submitGameVersion(
     duration_ms: number | null;
   }>;
   if (!files.results.length) throw new HttpError(409, "EMPTY_VERSION_FILES");
+  const sizes = new Map<string, number>();
   for (const f of files.results) {
     if (!f.stored_sha || f.stored_size !== f.size) {
       throw new HttpError(409, "MISSING_GAME_BLOBS");
     }
+    sizes.set(f.sha256, f.size);
   }
 
   const slices = slicesBatch as D1Result<{ clip_path: string; duration_ms: number }>;
@@ -379,16 +390,16 @@ export async function submitGameVersion(
     }
   }
 
-  const uniqueHashes = [...new Set(files.results.map((f) => f.sha256))];
-  let headCursor = 0;
+  const pending = sizes.entries();
   let missingInR2 = false;
   await Promise.all(
-    Array.from({ length: Math.min(16, uniqueHashes.length) }, async () => {
-      while (!missingInR2 && headCursor < uniqueHashes.length) {
-        const idx = headCursor;
-        headCursor += 1;
-        const obj = await bucket.head(`game-blobs/${uniqueHashes[idx]}`);
-        if (!obj) missingInR2 = true;
+    Array.from({ length: Math.min(16, sizes.size) }, async () => {
+      while (!missingInR2) {
+        const next = pending.next();
+        if (next.done) break;
+        const [sha256, size] = next.value;
+        const obj = await bucket.head(`game-blobs/${sha256}`);
+        if (obj?.size !== size) missingInR2 = true;
       }
     }),
   );
@@ -457,5 +468,6 @@ export async function submitGameVersion(
   if (!receipt) throw new Error("MISSING_MUTATION_RECEIPT");
   if (receipt.fingerprint !== fingerprint) throw new HttpError(409, "IDEMPOTENCY_CONFLICT");
   if (receipt.status !== 200) return json(JSON.parse(receipt.response), receipt.status);
+  if (compact) return getGameUploadReceipt(db, gameId, versionId, principal, 200);
   return getGameVersionDetail(db, config, versionId, principal);
 }

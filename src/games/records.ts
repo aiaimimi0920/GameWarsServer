@@ -1,12 +1,13 @@
 import { HttpError, json, uuid } from "../http";
 import {
-  FEED_FILES_SQL,
-  isNativeFirstPage,
-  type ManifestSnapshot,
-  manifestFields,
-  manifestQuery,
-  rememberManifests,
-} from "./feed-manifests";
+  decodeSlices,
+  type FeedRow,
+  mapFeedRow,
+  type NativeCards,
+  type PageRow,
+  restoreCard,
+} from "./feed-cards";
+import { manifestQuery, rememberManifests } from "./feed-manifests";
 import { mayReadReview, type ReviewConfig, reviewers } from "./policy";
 
 const verifiedGameSchemaDbs = new WeakSet<D1Database>();
@@ -28,86 +29,31 @@ export function isMissingGamesTable(error: unknown): boolean {
   return /no such table:\s*game(?:s|_)/i.test(message);
 }
 
-interface FeedRow {
-  publication_id: string;
-  game_id: string;
-  version_id: string;
-  slug: string;
-  label: string;
-  title: string;
-  summary: string;
-  orientation: string;
-  controls_json: string;
-  entry_path: string;
-  total_bytes: number;
-  file_count: number;
-  boot_files_json: string;
-  overview_clip_json: string | null;
-  slices_json: string;
-  files_json?: string | null;
-  published_at: number;
-}
-
-function mapFeedRow(row: FeedRow, snapshot?: ManifestSnapshot) {
-  const pubId = row.publication_id;
-  const basePlay = `/v1/games/play/${pubId}`;
-  const overview = row.overview_clip_json ? JSON.parse(row.overview_clip_json) : null;
-  const slices = (JSON.parse(row.slices_json) as Array<Record<string, unknown>>).map(
-    (s): Record<string, unknown> => ({
-      ...s,
-      clipUrl: `${basePlay}/${String(s.clipPath)}`,
-      presetUrl: `${basePlay}/${String(s.presetPath)}`,
-    }),
-  );
-  return {
-    publicationId: pubId,
-    gameId: row.game_id,
-    versionId: row.version_id,
-    slug: row.slug,
-    label: row.label,
-    title: row.title,
-    summary: row.summary,
-    orientation: row.orientation,
-    controls: JSON.parse(row.controls_json),
-    entryPath: row.entry_path,
-    entryUrl: `${basePlay}/${row.entry_path}`,
-    totalBytes: row.total_bytes,
-    fileCount: row.file_count,
-    bootFiles: JSON.parse(row.boot_files_json),
-    overviewClip: overview
-      ? { ...overview, clipUrl: `${basePlay}/${String(overview.clipPath)}` }
-      : null,
-    climaxSlices: slices,
-    defaultSliceId: String(slices[0]?.id ?? ""),
-    ...manifestFields(row, snapshot),
-    publishedAt: row.published_at,
-  };
-}
-
 function slicesSql(version: "v.id" | "page.version_id") {
+  // ordinal 限 0..2 且版本内唯一；读满三条就停止，不再探下一版本的索引行。
   return `COALESCE((
-  SELECT json_group_array(json_object(
-    'id', s.slice_id,
-    'title', s.title,
-    'loadoutTags', json(s.loadout_tags_json),
-    'clipPath', s.clip_path,
-    'durationMs', s.duration_ms,
-    'preloadFiles', json(s.preload_files_json),
-    'preloadBytes', s.preload_bytes,
-    'presetPath', s.preset_path
+  SELECT json_group_array(json_array(
+    s.slice_id, s.title, json(s.loadout_tags_json), s.clip_path, s.duration_ms,
+    json(s.preload_files_json), s.preload_bytes, s.preset_path
   ))
   FROM (
     SELECT * FROM game_version_slices
     WHERE version_id = ${version}
     ORDER BY ordinal ASC
+    LIMIT 3
   ) s
 ), '[]')`;
 }
 
-const FEED_METADATA = `p.id AS publication_id, g.id AS game_id, v.id AS version_id, g.slug,
+function feedColumns(boot: boolean) {
+  return `p.id AS publication_id, p.game_id, v.id AS version_id,
   v.label, v.title, v.summary, v.orientation, v.controls_json, v.entry_path,
-  v.total_bytes, v.file_count, v.boot_files_json, v.overview_clip_json, p.published_at`;
-const PAGE_COLUMNS = `page.*, ${slicesSql("page.version_id")} AS slices_json`;
+  v.total_bytes, v.file_count, ${boot ? "NULLIF(v.boot_files_json COLLATE BINARY, ?) AS boot_files_json" : "v.boot_files_json"}, v.overview_clip_json, p.published_at`;
+}
+const FEED_COLUMNS = feedColumns(false);
+const FEED_METADATA = `${FEED_COLUMNS}, g.slug`;
+const PAGE_SLICES = slicesSql("page.version_id");
+const PAGE_COLUMNS = `page.*, ${PAGE_SLICES} AS slices_json`;
 
 export function cardsRequested(url: URL) {
   const view = url.searchParams.get("view");
@@ -121,44 +67,63 @@ export async function readFeedPage(
   sourceSql: string,
   args: unknown[],
   limit: number,
-  cards: boolean,
-  reuseManifests = false,
+  cards: boolean | "library",
+  native?: NativeCards,
+  after = "",
 ) {
   const ordered = `${sourceSql} ORDER BY p.id ASC LIMIT ?`;
   // 卡片没有重型文件聚合，保留索引顺序的流式 limit + 1 查询，不物化临时页。
   if (cards) {
+    // 互动库在完成可玩性校验时已取到 slug，分页后不必再按主键查一遍 games。
+    const metadata = cards === "library" ? `${FEED_COLUMNS}, p.slug, p.has_more` : FEED_METADATA;
     const { results } = await db
-      .prepare(`SELECT ${FEED_METADATA}, ${slicesSql("v.id")} AS slices_json ${ordered}`)
+      .prepare(`SELECT ${metadata}, ${slicesSql("v.id")} AS slices_json ${ordered}`)
       .bind(...args, limit + 1)
-      .all<FeedRow>();
-    const hasNext = results.length > limit;
-    return feedPage(hasNext ? results.slice(0, limit) : results, hasNext);
+      .all<FeedRow & { has_more?: number }>();
+    const hasNext = results.length > limit || results[0]?.has_more === 1;
+    const rows = hasNext ? results.slice(0, limit) : results;
+    return {
+      items: rows.map((row) => mapFeedRow(row)),
+      nextAfter: hasNext ? (rows.at(-1)?.publication_id ?? null) : null,
+    };
   }
   // 原生清单每款最多 512 个文件。只计数有界候选，不为探针行展开文件或切片。
-  const files = manifestQuery(reuseManifests ? db : undefined);
+  const files = manifestQuery(db, { after, limit });
+  const templates = native?.templates;
+  const metadata = templates?.boot ? `${feedColumns(true)}, g.slug` : FEED_METADATA;
+  const columns = templates?.slices
+    ? `page.*, NULLIF(${PAGE_SLICES} COLLATE BINARY, ?) AS slices_json`
+    : PAGE_COLUMNS;
   const { results } = await db
     .prepare(
-      `WITH candidates AS MATERIALIZED (SELECT ${FEED_METADATA} ${ordered}), page AS (
+      `WITH candidates AS MATERIALIZED (SELECT ${metadata} ${ordered}), page AS (
         SELECT * FROM candidates ORDER BY publication_id LIMIT ?
       )
-      SELECT ${PAGE_COLUMNS}, ${files.sql} AS files_json, (SELECT COUNT(*) FROM candidates) AS page_size
+      SELECT ${columns}, ${files.sql} AS files_json, (SELECT COUNT(*) FROM candidates) AS page_size
       FROM page ORDER BY page.publication_id`,
     )
-    .bind(...args, limit + 1, limit, ...files.args)
-    .all<FeedRow & { page_size: number }>();
-  const page = feedPage(results, (results[0]?.page_size ?? 0) > limit, files.snapshot);
-  if (reuseManifests) rememberManifests(db, page.items, files.snapshot);
-  return page;
-}
-
-function feedPage(results: FeedRow[], hasNext: boolean, snapshot?: ManifestSnapshot) {
+    .bind(
+      ...(templates?.boot ? [templates.boot] : []),
+      ...args,
+      limit + 1,
+      limit,
+      ...(templates?.slices ? [templates.slices] : []),
+      ...files.args,
+    )
+    .all<PageRow>();
+  const items = results.map((result) => {
+    const row = restoreCard(result, templates);
+    return native ? native.mapRow(row, files.snapshot) : mapFeedRow(row, files.snapshot);
+  });
+  if (native) rememberManifests(db, items, files.snapshot);
   return {
-    items: results.map((row) => mapFeedRow(row, snapshot)),
-    nextAfter: hasNext ? (results.at(-1)?.publication_id ?? null) : null,
+    items,
+    nextAfter:
+      (results[0]?.page_size ?? 0) > limit ? (results.at(-1)?.publication_id ?? null) : null,
   };
 }
 
-export async function listGameFeed(db: D1Database, url: URL) {
+export async function listGameFeed(db: D1Database, url: URL, native?: NativeCards) {
   const allowed = new Set(["limit", "after", "orientation", "q", "view"]);
   for (const key of url.searchParams.keys()) {
     if (!allowed.has(key) || url.searchParams.getAll(key).length !== 1) {
@@ -183,7 +148,8 @@ export async function listGameFeed(db: D1Database, url: URL) {
   const conditions = [
     "p.state = 'published'",
     "g.state = 'active'",
-    "v.state = 'approved'",
+    // 先用唯一版本主键定位，再验 STRICT TEXT 状态，避免非唯一组合索引额外探行。
+    "+v.state = 'approved'",
     "v.game_revision = g.revision",
     "p.version_revision = v.revision",
   ];
@@ -211,7 +177,8 @@ export async function listGameFeed(db: D1Database, url: URL) {
       args,
       limit,
       cards,
-      isNativeFirstPage(url),
+      native,
+      after,
     );
   } catch (error) {
     if (isMissingGamesTable(error)) return { items: [], nextAfter: null };
@@ -219,11 +186,13 @@ export async function listGameFeed(db: D1Database, url: URL) {
   }
 }
 
-export async function getPublicGameFeedItem(db: D1Database, pubId: string) {
+export async function getPublicGameFeedItem(db: D1Database, pubId: string, cards = false) {
   try {
+    const files = manifestQuery(cards ? undefined : db, { publicationId: pubId });
+    const projection = cards ? "" : `, ${files.sql} AS files_json`;
     const row = await db
       .prepare(
-        `SELECT ${PAGE_COLUMNS}, ${FEED_FILES_SQL} AS files_json FROM (SELECT ${FEED_METADATA}
+        `SELECT ${PAGE_COLUMNS}${projection} FROM (SELECT ${FEED_METADATA}
          FROM game_publications p
          JOIN games g ON g.id = p.game_id
          JOIN game_versions v ON v.id = p.version_id
@@ -231,10 +200,10 @@ export async function getPublicGameFeedItem(db: D1Database, pubId: string) {
            AND v.state = 'approved' AND v.game_revision = g.revision
            AND p.version_revision = v.revision) page`,
       )
-      .bind(pubId)
+      .bind(...files.args, pubId)
       .first<FeedRow>();
     if (!row) throw new HttpError(404, "NOT_FOUND");
-    return mapFeedRow(row);
+    return mapFeedRow(row, files.snapshot);
   } catch (error) {
     if (isMissingGamesTable(error)) throw new HttpError(404, "NOT_FOUND");
     throw error;
@@ -398,11 +367,55 @@ export async function listPendingGameReviews(
   });
 }
 
+function missingGameBlobs(db: D1Database, versionId: string, compact: boolean) {
+  const detail = compact ? "" : ", MAX(f.content_type) AS content_type, MIN(f.path) AS sample_path";
+  return db
+    .prepare(
+      `SELECT f.sha256, MAX(f.size) AS size${detail}
+       FROM game_version_files f
+       LEFT JOIN game_blobs b ON b.sha256 = f.sha256
+       WHERE f.version_id = ? AND b.sha256 IS NULL
+       GROUP BY f.sha256`,
+    )
+    .bind(versionId);
+}
+
+// 只投影已完成操作的当前结果，不把缺块清单或可变的审核状态写入幂等回执。
+export async function getGameUploadReceipt(
+  db: D1Database,
+  gameId: string,
+  versionId: string,
+  principal: string,
+  status: 200 | 201,
+): Promise<Response> {
+  const version = db
+    .prepare(
+      `SELECT v.id, v.label, v.state, v.revision
+       FROM game_versions v JOIN games g ON g.id = v.game_id
+       WHERE v.id = ? AND g.id = ? AND g.owner = ? AND g.state = 'active'`,
+    )
+    .bind(versionId, gameId, principal);
+  if (status === 200) {
+    const row = await version.first();
+    if (!row) throw new HttpError(404, "NOT_FOUND");
+    return json(row);
+  }
+  const [current, missing] = await db.batch<Record<string, unknown>>([
+    version,
+    missingGameBlobs(db, versionId, true),
+  ]);
+  const row = current?.results[0];
+  if (!row) throw new HttpError(404, "NOT_FOUND");
+  if (!missing) throw new Error("MISSING_UPLOAD_PLAN");
+  return json({ ...row, missingBlobs: missing.results }, status);
+}
+
 export async function getGameVersionDetail(
   db: D1Database,
   config: ReviewConfig,
   versionId: string,
   principal: string,
+  status: 200 | 201 = 200,
 ): Promise<Response> {
   const isReviewer = mayReadReview(config, principal);
   let row: Record<string, unknown> | undefined;
@@ -416,7 +429,10 @@ export async function getGameVersionDetail(
     const [detailBatch, missingBatch] = await db.batch([
       db
         .prepare(
-          `SELECT v.*, g.owner, g.slug, g.revision AS current_game_revision, g.state AS game_state,
+          `SELECT v.id, v.game_id, v.label, v.game_revision, v.title, v.summary, v.orientation,
+                  v.controls_json, v.entry_path, v.total_bytes, v.file_count, v.boot_files_json,
+                  v.overview_clip_json, v.state, v.revision, v.reviewer, v.review_decision,
+                  v.review_reason, v.verified_slices_json, g.owner, g.slug, g.revision AS current_game_revision,
                   ${slicesSql("v.id")} AS slices_json,
                   p.id AS publication_id, p.state AS publication_state, p.revision AS publication_revision
            FROM game_versions v
@@ -425,15 +441,7 @@ export async function getGameVersionDetail(
            WHERE v.id = ? AND g.state = 'active'`,
         )
         .bind(versionId),
-      db
-        .prepare(
-          `SELECT f.sha256, MAX(f.size) AS size, MAX(f.content_type) AS content_type, MIN(f.path) AS sample_path
-           FROM game_version_files f
-           LEFT JOIN game_blobs b ON b.sha256 = f.sha256
-           WHERE f.version_id = ? AND b.sha256 IS NULL
-           GROUP BY f.sha256`,
-        )
-        .bind(versionId),
+      missingGameBlobs(db, versionId, false),
     ]);
     row = (detailBatch as D1Result<Record<string, unknown>>).results[0];
     missingRows = (
@@ -451,9 +459,7 @@ export async function getGameVersionDetail(
   if (!row || (row.owner !== principal && !isReviewer)) {
     throw new HttpError(404, "NOT_FOUND");
   }
-  const missing = { results: missingRows };
-
-  return json({
+  const detail = {
     id: row.id,
     gameId: row.game_id,
     slug: row.slug,
@@ -468,7 +474,7 @@ export async function getGameVersionDetail(
     fileCount: row.file_count,
     bootFiles: JSON.parse(String(row.boot_files_json)),
     overviewClip: row.overview_clip_json ? JSON.parse(String(row.overview_clip_json)) : null,
-    climaxSlices: JSON.parse(String(row.slices_json)),
+    climaxSlices: decodeSlices(String(row.slices_json)),
     state: row.state,
     revision: row.revision,
     bindingCurrent: row.game_revision === row.current_game_revision,
@@ -476,7 +482,7 @@ export async function getGameVersionDetail(
     reviewReason: row.review_reason,
     reviewer: row.reviewer,
     verifiedSliceIds: row.verified_slices_json ? JSON.parse(String(row.verified_slices_json)) : [],
-    missingBlobs: missing.results.map((b) => ({
+    missingBlobs: missingRows.map((b) => ({
       sha256: b.sha256,
       size: b.size,
       contentType: b.content_type,
@@ -489,5 +495,6 @@ export async function getGameVersionDetail(
           revision: row.publication_revision,
         }
       : null,
-  });
+  };
+  return json(detail, status);
 }

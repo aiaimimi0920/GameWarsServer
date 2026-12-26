@@ -67,8 +67,15 @@ export async function getGameSave(
   principal: string,
   gameId: string,
   slot: string,
+  known: string | null,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
+  if (known !== null) {
+    const match = /^([1-9]\d{0,15}):[0-9a-f]{64}$/.exec(known);
+    if (!match || !Number.isSafeInteger(Number(match[1]))) {
+      throw new HttpError(400, "INVALID_SAVE_HINT");
+    }
+  }
   let row: {
     slot: string;
     revision: number;
@@ -92,6 +99,10 @@ export async function getGameSave(
   }
   if (!row) {
     return json({ slot, revision: 0, size: 0, sha256: null, clientPlatform: null, data: null });
+  }
+  // 仅协商当前身份和槽位的进度，不能按 revision 单独命中（删档重建会复用版本号）。
+  if (known !== null && known === `${row.revision}:${row.sha256}`) {
+    return new Response(null, { status: 204, headers: { "Cache-Control": "private, no-store" } });
   }
   const obj = await bucket.get(row.object_key);
   if (!obj) throw new HttpError(409, "SAVE_OBJECT_MISSING");

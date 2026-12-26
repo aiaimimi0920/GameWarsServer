@@ -116,7 +116,7 @@ export async function withResponse(
   if (
     publicRead &&
     (method !== "GET" ||
-      !/^\/v1\/games\/(?:feed(?:\?|\/[0-9a-f-]{36}(?:\/social)?$|$)|creators\/[0-9a-f]{32}(?:\?|$))/.test(
+      !/^\/v1\/games\/(?:feed(?:\?|\/[0-9a-f-]{36}(?:\/social|\?view=cards)?$|$)|creators\/[0-9a-f]{32}(?:\?|$))/.test(
         path,
       ))
   ) {
@@ -174,4 +174,104 @@ export async function withResponse(
 
 export function api(path, options = {}) {
   return withResponse(path, options, (res) => res.json());
+}
+
+export function fetchFeedCard(publicationId, signal, reload = false) {
+  return api(`/v1/games/feed/${encodeURIComponent(publicationId)}?view=cards`, {
+    publicRead: true,
+    signal,
+    reload,
+  });
+}
+
+// 切短片时保留仍需的在途 URL。已取消的请求也要等到真正结束才归还并发名额。
+export function createPrewarmScheduler(paused) {
+  const warmed = new Set();
+  const active = new Map();
+  let queue = new Set();
+  let timer = null;
+  let nextEntry = null;
+
+  function remember(url) {
+    if (warmed.size >= 256) warmed.delete(warmed.values().next().value);
+    warmed.add(url);
+  }
+
+  function stop() {
+    clearTimeout(timer);
+    timer = null;
+    queue.clear();
+    nextEntry = null;
+    for (const ctrl of active.values()) ctrl.abort();
+  }
+
+  async function download(url) {
+    const ctrl = new AbortController();
+    active.set(url, ctrl);
+    const { signal } = ctrl;
+    try {
+      const res = await fetch(url, { signal, credentials: "omit" });
+      if (res.ok && res.body) {
+        await res.body.pipeTo(new WritableStream(), { signal });
+        if (!signal.aborted) remember(url);
+      } else await res.body?.cancel();
+    } catch {
+      // 预热失败不计为命中；前台仍可按需读取。
+    } finally {
+      active.delete(url);
+      pump();
+    }
+  }
+
+  function pump() {
+    if (timer !== null || paused()) return;
+    for (const url of queue) {
+      if (active.size >= 2) return;
+      if (active.has(url)) continue;
+      queue.delete(url);
+      if (!warmed.has(url)) void download(url);
+    }
+    if (!active.size && nextEntry) {
+      const url = nextEntry;
+      nextEntry = null;
+      if (!warmed.has(url)) void download(url);
+    }
+  }
+
+  function schedule(item, clip, nextItem) {
+    if (!item || !clip || paused()) return stop();
+    const base = `/v1/games/play/${item.publicationId}`;
+    const wanted = new Set([item.entryUrl, clip.presetUrl].filter(Boolean));
+    for (const path of item.bootFiles || []) wanted.add(`${base}/${path}`);
+    for (const path of clip.preloadFiles || []) wanted.add(`${base}/${path}`);
+    // 当前短片由 video 按需读取，不能因启动清单重叠再并发下载整个视频。
+    wanted.delete(clip.clipUrl);
+    for (const url of wanted) if (warmed.has(url)) wanted.delete(url);
+    let next = nextItem?.entryUrl || null;
+    if (wanted.has(next) || warmed.has(next)) next = null;
+    for (const [url, ctrl] of active) {
+      if (ctrl.signal.aborted) continue;
+      if (wanted.delete(url)) continue;
+      if (url === next && !wanted.size) next = null;
+      else ctrl.abort();
+    }
+    // 同一组资源反复重绘时不重置防抖时间，也不暂停已经开始的队列。
+    if (
+      next === nextEntry &&
+      wanted.size === queue.size &&
+      [...wanted].every((url) => queue.has(url))
+    )
+      return;
+    nextEntry = next;
+    queue = wanted;
+    clearTimeout(timer);
+    timer = null;
+    if (!queue.size && !nextEntry) return;
+    timer = setTimeout(() => {
+      timer = null;
+      pump();
+    }, 220);
+  }
+
+  return { stop, schedule };
 }

@@ -79,8 +79,11 @@ export class PublicJsonBody {
     readonly etag: string,
   ) {}
 
-  static async encode(value: unknown) {
-    const bytes = SHARED_TEXT_ENCODER.encode(JSON.stringify(value));
+  static encode(value: unknown) {
+    return PublicJsonBody.fromEncodedJson(SHARED_TEXT_ENCODER.encode(JSON.stringify(value)));
+  }
+
+  static async fromEncodedJson(bytes: Uint8Array) {
     return new PublicJsonBody(bytes, await etagOf(bytes));
   }
 }
@@ -116,11 +119,18 @@ function publicHeaders(data: PublicJson) {
   });
 }
 
-function serveJson(request: Request, data: PublicJson, miss = false): Response {
+// 仅在本次请求需要正文时投影；共享字节只读，命中的边缘流由投影消费或取消。
+type JsonProjection = (
+  headers: Headers,
+  body: Uint8Array | ReadableStream | null,
+) => Promise<Response>;
+
+function serveJson(request: Request, data: PublicJson, project?: JsonProjection, miss = false) {
   const headers = publicHeaders(data);
   if (miss) headers.set("X-Traffic-Cache", "MISS");
   if (ifNoneMatch(request, data.etag)) return notModified(headers);
-  return new Response(request.method === "HEAD" ? null : data.bytes, { headers });
+  if (request.method === "HEAD") return new Response(null, { headers });
+  return project ? project(headers, data.bytes) : new Response(data.bytes, { headers });
 }
 
 export function defaultEdgeCache(): Cache | null {
@@ -166,17 +176,19 @@ export async function withPublicEdgeCache(
   load: () => Promise<unknown>,
   ctx?: ExecutionContext,
   cacheControl = "public, max-age=5, s-maxage=60, stale-while-revalidate=300",
+  project?: JsonProjection,
 ): Promise<Response> {
   const cache =
     freshSeconds > 0 && ["GET", "HEAD"].includes(request.method) ? defaultEdgeCache() : null;
-  if (!cache) return serveJson(request, await encodePublicJson(load, cacheControl));
+  if (!cache) return serveJson(request, await encodePublicJson(load, cacheControl), project);
   const key = new Request(request.url);
   const hit = await cache.match(key);
   if (!hit) {
-    if (flights.size >= MAX_FLIGHTS && !flights.has(key.url)) {
-      return serveJson(request, await encodePublicJson(load, cacheControl), true);
-    }
-    return serveJson(request, await fill(cache, key, freshSeconds, load, cacheControl, ctx), true);
+    const data =
+      flights.size >= MAX_FLIGHTS && !flights.has(key.url)
+        ? await encodePublicJson(load, cacheControl)
+        : await fill(cache, key, freshSeconds, load, cacheControl, ctx);
+    return serveJson(request, data, project, true);
   }
   const freshUntil = Number(hit.headers.get(INTERNAL_FRESH_UNTIL) ?? "0");
   const isStale = freshUntil > 0 && Date.now() >= freshUntil;
@@ -195,7 +207,7 @@ export async function withPublicEdgeCache(
     await hit.body?.cancel();
     return unchanged ? notModified(headers) : new Response(null, { headers });
   }
-  return new Response(hit.body, { headers });
+  return project ? project(headers, hit.body) : new Response(hit.body, { headers });
 }
 
 export async function maybePurgePublicEdgeCache(
@@ -249,7 +261,8 @@ export async function maybePurgePublicEdgeCache(
       }
     }
     if (pubId) {
-      targets.push(`/v1/games/feed/${pubId}`, `/v1/games/feed/${pubId}/social`);
+      const detail = `/v1/games/feed/${pubId}`;
+      targets.push(detail, `${detail}?view=cards`, `${detail}/social`);
       if (db) addCreatorTargets(await creatorIdForPublication(db, pubId).catch(() => null));
     }
   }

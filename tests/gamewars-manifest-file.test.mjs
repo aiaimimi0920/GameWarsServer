@@ -89,6 +89,20 @@ test("原生首屏后首次读取多条路径省去文件 JOIN，逐次核验发
     assert.equal(feed.status, 200);
     const files = (await feed.json()).items[0].files;
     assert.equal(files.length, 8);
+    // 单独的 DB 实例模拟没有原生完整清单、只有逐路径提示的 Web 读取。
+    const web = wrapDb(f.db);
+    const webAsset = (path) =>
+      worker.fetch(
+        new Request(`https://gamewars.test/v1/games/play/${a.pubId}/${path}`, {
+          headers: { "If-None-Match": "*" },
+        }),
+        { ...env, DB: web.db },
+      );
+    for (const { path } of files) assert.equal((await webAsset(path)).status, 304);
+    assert.equal(
+      web.stats.prepareSql.filter((sql) => sql.includes("game_version_files")).length,
+      8,
+    );
     const asset = (path, headers) =>
       worker.fetch(
         new Request(`https://gamewars.test/v1/games/play/${a.pubId}/${path}`, { headers }),
@@ -141,6 +155,12 @@ test("原生首屏后首次读取多条路径省去文件 JOIN，逐次核验发
         .bind(v2, a.sha),
       f.db.prepare("UPDATE game_publications SET version_id=? WHERE id=?").bind(v2, a.pubId),
     ]);
+    web.stats.prepareSql.length = 0;
+    for (const { path } of files) {
+      assert.equal((await webAsset(path)).status, path === "index.html" ? 304 : 404);
+    }
+    t.diagnostic(`8 Web paths after republish: D1 queries=${web.stats.prepareSql.length}`);
+    assert.equal(web.stats.prepareSql.length, 9);
     assert.equal((await asset("assets/1.bin", { "If-None-Match": etag })).status, 404);
     stats.prepareSql.length = 0;
     assert.equal((await asset("assets/2.bin")).status, 404);

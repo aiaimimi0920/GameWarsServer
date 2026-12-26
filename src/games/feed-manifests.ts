@@ -1,7 +1,7 @@
 import { knownGameContentType, MAX_GAME_FILE_COUNT } from "./manifest";
 
 // 版本创建时一次写入文件表，换版使用新 ID。只复用公开文件，不缓存可见性或卡片字段。
-export const FEED_FILES_SQL = `COALESCE((
+const FEED_FILES_SQL = `COALESCE((
   SELECT json_group_array(json_array(f.path, f.sha256, f.size))
   FROM (
     SELECT path, sha256, size FROM game_version_files
@@ -77,14 +77,23 @@ export function isNativeFirstPage(url: URL) {
   );
 }
 
-export function manifestQuery(db: D1Database | undefined) {
+export const MIN_REUSED_FILES = 8;
+
+export function manifestQuery(
+  db: D1Database | undefined,
+  selection: { publicationId: string } | { after: string; limit: number },
+) {
   const snapshot = db && previous.get(db);
   if (!snapshot?.size) return { sql: FEED_FILES_SQL, args: [], snapshot };
   const args = [];
   for (const [id, entry] of snapshot) {
     // 小清单仅用于启动路径查找，刷新首屏时仍让 D1 直接返回，避免多付四个绑定参数。
-    if (entry.files.length < 8) continue;
+    // 首屏按发布 ID 升序保存。跳过游标以前的 UUID；筛选造成不命中时由同一查询回表。
+    if ("publicationId" in selection ? id !== selection.publicationId : id <= selection.after)
+      continue;
+    if (entry.files.length < MIN_REUSED_FILES) continue;
     args.push(id, entry.version, entry.files.length, entry.bytes);
+    if ("limit" in selection && args.length >= selection.limit * 4) break;
   }
   if (!args.length) return { sql: FEED_FILES_SQL, args, snapshot };
   // 最多 80 个绑定参数。仅在已通过当前发布条件的页内跳过匹配版本的相关子查询。

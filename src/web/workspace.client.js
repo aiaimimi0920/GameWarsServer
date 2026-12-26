@@ -398,23 +398,30 @@ function initGameWorkbench() {
           }
         }),
       );
-      const createPayload = {
-        label,
-        gameRevision: game.revision,
-        manifest,
-        files: filesMeta,
-      };
-      const opCreate = operationKey("version:create", {
-        g: game.id,
-        l: createPayload.label,
-      });
-      const ver = await api(`/v1/games/${game.id}/versions`, {
+      const opCreate = operationKey("version:create", { g: game.id, l: label });
+      const ver = await api(`/v1/games/${game.id}/versions?view=upload`, {
         method: "POST",
         key: opCreate.key,
-        body: createPayload,
+        body: { label, gameRevision: game.revision, manifest, files: filesMeta },
       });
-      const missingList = ver.missingBlobs || [];
-      const totalMissingBytes = missingList.reduce((acc, m) => acc + (m.size || 0), 0);
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(ver?.id) ||
+        !Number.isSafeInteger(ver.revision) ||
+        ver.revision < 1 ||
+        ver.label !== label ||
+        !Array.isArray(ver.missingBlobs) ||
+        ver.missingBlobs.length > filesBySha.size
+      )
+        throw new Error("上传计划无效");
+      // 开启并发前核对整份计划；移走已选中的文件，剩下的就是去重复用量。
+      let totalMissingBytes = 0;
+      const missingList = ver.missingBlobs.map(({ sha256, size }) => {
+        const file = filesBySha.get(sha256);
+        if (!file || file.size !== size) throw new Error("上传计划无效");
+        filesBySha.delete(sha256);
+        totalMissingBytes += size;
+        return { sha256, file };
+      });
       let completedCount = 0;
       let completedBytes = 0;
       let cursor = 0;
@@ -424,13 +431,15 @@ function initGameWorkbench() {
           while (!controller.signal.aborted && cursor < missingList.length) {
             const idx = cursor;
             cursor += 1;
-            const missing = missingList[idx];
-            const srcFile = filesBySha.get(missing.sha256);
-            if (!srcFile) throw new Error(`本地分块缺失：${missing.sha256}`);
+            const { sha256, file: srcFile } = missingList[idx];
             await withResponse(
-              `/v1/games/${game.id}/versions/${ver.id}/blobs/${missing.sha256}`,
+              `/v1/games/${game.id}/versions/${ver.id}/blobs/${sha256}?view=ack`,
               { method: "PUT", raw: true, body: srcFile, signal: controller.signal },
-              (res) => res.json(),
+              (res) => {
+                if (res.status === 204) return;
+                if (res.status === 200) return res.json();
+                throw new Error(`UNEXPECTED_BLOB_UPLOAD_STATUS: ${res.status}`);
+              },
             );
             completedCount += 1;
             completedBytes += srcFile.size;
@@ -441,13 +450,14 @@ function initGameWorkbench() {
         }),
       );
       const opSub = operationKey("version:submit", { v: ver.id, rev: ver.revision });
-      await api(`/v1/games/${game.id}/versions/${ver.id}/submit`, {
+      const submitted = await api(`/v1/games/${game.id}/versions/${ver.id}/submit?view=upload`, {
         method: "POST",
         key: opSub.key,
         body: { revision: ver.revision },
       });
+      if (submitted?.id !== ver.id) throw new Error("提审回执无效");
       setBanner(
-        `版本 ${ver.label} 去重上传并提审完成（新传 ${missingList.length} 块，去重复用 ${Math.max(0, filesBySha.size - missingList.length)} 块）！`,
+        `版本 ${ver.label} 去重上传并提审完成（新传 ${missingList.length} 块，去重复用 ${filesBySha.size} 块）！`,
         "success",
       );
       if (selectedGame?.id === game.id) await loadOwnerVersions(game.id);

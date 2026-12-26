@@ -1,14 +1,24 @@
 import { HttpError, uuid } from "../http";
-import { PublicJsonBody, withPublicEdgeCache } from "../traffic/cache";
+import { type PublicJsonBody, withPublicEdgeCache } from "../traffic/cache";
+import { cardTemplates, type NativeCards, nativeCards } from "./feed-cards";
+import {
+  type CardBytes,
+  encodeNativePage,
+  encodePageBytes,
+  largeCard,
+  type Page,
+} from "./feed-encoding";
 import { isNativeFirstPage } from "./feed-manifests";
 import { listGameFeed } from "./records";
 
 const KNOWN = "X-GameWars-Known-Manifests";
 
-type Page = Awaited<ReturnType<typeof listGameFeed>>;
 interface EncodedFeed {
   page: Page;
   body: PublicJsonBody;
+  cards: CardBytes | undefined;
+  inputs: NativeCards["inputs"];
+  templates: ReturnType<typeof cardTemplates>;
 }
 
 // 每个 DB 最多留一份原生首屏；超大页正常返回，不常驻额外的编码副本。
@@ -18,28 +28,20 @@ const MAX_ENCODED_BYTES = 2 * 1024 * 1024;
 function samePage(page: Page, previous: Page) {
   if (page.nextAfter !== previous.nextAfter || page.items.length !== previous.items.length)
     return false;
-  return page.items.every((item, index) => {
-    const old = previous.items[index];
-    if (!old) return false;
-    // 大清单必须来自同一份不可变文件快照。小清单每次从 D1 返回，直接连同卡片比较。
-    if (item.files !== old.files) {
-      return (
-        (item.files?.length ?? 0) < 8 &&
-        (old.files?.length ?? 0) < 8 &&
-        JSON.stringify(item) === JSON.stringify(old)
-      );
-    }
-    const { files: _files, ...card } = item;
-    const { files: _previousFiles, ...previousCard } = old;
-    return JSON.stringify(card) === JSON.stringify(previousCard);
-  });
+  return page.items.every((item, index) => item === previous.items[index]);
 }
 
-async function encodeFeed(db: D1Database, page: Page, previous?: EncodedFeed) {
+async function encodeFeed(
+  db: D1Database,
+  page: Page,
+  inputs: NativeCards["inputs"],
+  previous?: EncodedFeed,
+) {
   if (previous && samePage(page, previous.page)) return previous.body;
-  const body = await PublicJsonBody.encode(page);
+  const { body, cards } = await encodeNativePage(page, previous?.cards);
   if (recent.get(db) === previous) {
-    if (body.bytes.byteLength <= MAX_ENCODED_BYTES) recent.set(db, { page, body });
+    if (body.bytes.byteLength <= MAX_ENCODED_BYTES)
+      recent.set(db, { page, body, inputs, cards, templates: cardTemplates(inputs) });
     else recent.delete(db);
   }
   return body;
@@ -92,22 +94,46 @@ export async function publicFeed(
       const native = isNativeFirstPage(url);
       const previous = native ? recent.get(db) : undefined;
       // 客户端提示不作命中依据；可见性、顺序、游标和所有卡片字段都以本次查询为准。
-      const page = await listGameFeed(db, url);
+      const cards = native ? nativeCards(previous) : undefined;
+      const page = await listGameFeed(db, url, cards);
       if (known) loaded = page;
-      return native ? encodeFeed(db, page, previous) : page;
+      return cards ? encodeFeed(db, page, cards.inputs, previous) : page;
     },
     ctx,
+    undefined,
+    known
+      ? async (headers, body) => {
+          // SWR 刷新可能已完成；边缘流与单飞旁路只能靠实际返回的强标签复用快照。
+          const tag = headers.get("ETag");
+          const cached = recent.get(db);
+          const matching = cached?.body.etag === tag ? cached : undefined;
+          let page: Page;
+          if (body instanceof Uint8Array) {
+            // 只有本次回源或同标签快照可省解析；无快照的单飞加入者直接读共享字节。
+            page = loaded ?? matching?.page ?? JSON.parse(new TextDecoder().decode(body));
+          } else if (matching) {
+            page = matching.page;
+          } else {
+            page = await new Response(body).json<Page>();
+            body = null; // 无同标签快照，解析已消费边缘流。
+          }
+          return privateDelta(page, known, headers, tag, body, matching?.cards);
+        }
+      : undefined,
   );
   if (!url.searchParams.has("view")) response.headers.append("Vary", KNOWN);
-  if (!known || response.status !== 200) return response;
+  return response;
+}
 
-  // SWR 后台可能已刷新。边缘返回的强标签完全匹配时，才能免解析地使用已有对象。
-  const fresh = response.headers.get("X-Traffic-Cache") === "STALE" ? undefined : loaded;
-  const tag = response.headers.get("ETag");
-  const cached = recent.get(db);
-  const available = fresh ?? (cached?.body.etag === tag ? cached.page : undefined);
-  const page = available ?? (await response.json<Page>());
-  if (available) await response.body?.cancel();
+async function privateDelta(
+  page: Page,
+  known: Map<string, string>,
+  headers: Headers,
+  tag: string | null,
+  original: Uint8Array | ReadableStream | null,
+  cards: CardBytes | undefined,
+) {
+  let changed = false;
   const items = page.items.map((item) => {
     if (
       known.get(item.publicationId) !== item.versionId ||
@@ -115,14 +141,21 @@ export async function publicFeed(
       item.files.length !== item.fileCount
     )
       return item;
+    changed = true;
     const { files: _files, ...card } = item;
     return { ...card, filesUnchanged: true };
   });
-  const headers = new Headers(response.headers);
   headers.set("Cache-Control", "private, no-store");
   // 这是下一轮协商所需的完整页标签，不是当前增量正文的强 ETag。
   if (tag) headers.set("X-GameWars-Feed-ETag", tag);
   headers.delete("ETag");
   headers.delete("Content-Length");
+  // 客户端提示全部失效时，正文与本次完整页相同，不再编码上万条文件记录。
+  if (!changed && original) return new Response(original, { headers });
+  if (original && !(original instanceof Uint8Array)) await original.cancel();
+  // 只借用未裁剪的公开卡字节；请求专属的组合不写回索引或缓存。
+  if (cards && items.some(largeCard)) {
+    return new Response(encodePageBytes({ ...page, items }, cards), { headers });
+  }
   return Response.json({ ...page, items }, { headers });
 }
