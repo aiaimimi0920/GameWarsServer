@@ -65,11 +65,14 @@ test("首屏回源仍重查可见性，未变时不解析切片、编码卡片�
       worker.fetch(new Request(url, { headers, method }), env);
     let encodes = 0;
     let cardEncodes = 0;
+    let manifestKeys = 0;
     let sliceParses = 0;
     let hashes = 0;
     JSON.stringify = (value, ...rest) => {
       if (value?.items?.some?.((item) => item?.files?.length === 512)) encodes++;
       if (value?.publicationId && value.climaxSlices) cardEncodes++;
+      if (Array.isArray(value) && value[0] === a.pubId && value[1] === a.verId && value[2] === 512)
+        manifestKeys++;
       return stringify(value, ...rest);
     };
     JSON.parse = (value, ...rest) => {
@@ -90,6 +93,7 @@ test("首屏回源仍重查可见性，未变时不解析切片、编码卡片�
     assert.equal(first.headers.get("etag"), tag);
     assert.deepEqual([encodes, hashes], [1, 1]);
     assert.equal(sliceParses, 2);
+    assert.equal(manifestKeys, 1);
     sliceParses = 0;
     const conditional = {
       "If-None-Match": `W/${tag}`,
@@ -106,6 +110,7 @@ test("首屏回源仍重查可见性，未变时不解析切片、编码卡片�
     assert.deepEqual([encodes, hashes], [1, 1]);
     t.diagnostic(`3 hot reads: slice parses=${sliceParses}, card encodes=${cardEncodes}`);
     assert.deepEqual([sliceParses, cardEncodes], [0, 0]);
+    assert.equal(manifestKeys, 1, "304、HEAD 和完整热读均不重复编码清单键");
 
     // 文件和版本不变，只有发布时间变化，也必须重建强标签。
     await f.db
@@ -270,7 +275,7 @@ test("公开详情只复用首屏匹配的大清单，仍查询本次发布状�
     assert.equal(hot.headers.get("etag"), cold.headers.get("etag"));
     t.diagnostic(`512 files detail rows: ${reads[0].rows} -> ${reads[1].rows}`);
     assert.equal(reads[1].files, null);
-    assert.equal(reads[1].bindings, 5);
+    assert.equal(reads[1].bindings, 2, "详情只绑定一个完整清单键和发布 ID");
     assert.ok(reads[0].rows - reads[1].rows >= 512);
     const card = await (await get(`${detail}?view=cards`)).json();
     assert.equal(card.files, undefined);

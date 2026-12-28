@@ -1,4 +1,5 @@
 import { PublicJsonBody } from "../traffic/cache";
+import { objectCard } from "./feed-manifests";
 import type { listGameFeed } from "./records";
 
 export type Page = Awaited<ReturnType<typeof listGameFeed>>;
@@ -14,11 +15,23 @@ export function largeCard(item: Card) {
   return (item.files?.length ?? 0) >= MIN_SEGMENT_FILES;
 }
 
+export function wirePage(page: Page, tuples: boolean) {
+  return tuples ? page : { ...page, items: page.items.map(objectCard) };
+}
+
 // 仅按公开卡对象的引用命中。变更卡和增量投影都是新对象，必须重新编码；不扫描用户文本。
-export function encodePageBytes(page: Page, previous?: CardBytes, index?: Map<Card, Uint8Array>) {
+export function encodePageBytes(
+  page: Page,
+  tuples: boolean,
+  previous?: CardBytes,
+  index?: Map<Card, Uint8Array>,
+) {
   const { items, ...metadata } = page;
   const suffix = encoder.encode(`],${JSON.stringify(metadata).slice(1)}`);
-  const parts = items.map((item) => previous?.get(item) ?? encoder.encode(JSON.stringify(item)));
+  const parts = items.map(
+    (item) =>
+      previous?.get(item) ?? encoder.encode(JSON.stringify(tuples ? item : objectCard(item))),
+  );
   const size = parts.reduce((n, part) => n + part.byteLength, Math.max(0, items.length - 1));
   const bytes = new Uint8Array(prefix.byteLength + size + suffix.byteLength);
   bytes.set(prefix);
@@ -35,12 +48,12 @@ export function encodePageBytes(page: Page, previous?: CardBytes, index?: Map<Ca
   return bytes;
 }
 
-export async function encodeNativePage(page: Page, previous?: CardBytes) {
+export async function encodeNativePage(page: Page, tuples: boolean, previous?: CardBytes) {
   // 多份大清单才值得分卡编码。普通小页仍只做一次 JSON 序列化。
   if (page.items.filter(largeCard).length < 2) {
-    return { body: await PublicJsonBody.encode(page), cards: undefined };
+    return { body: await PublicJsonBody.encode(wirePage(page, tuples)), cards: undefined };
   }
   const cards = new Map<Card, Uint8Array>();
-  const body = await PublicJsonBody.fromEncodedJson(encodePageBytes(page, previous, cards));
+  const body = await PublicJsonBody.fromEncodedJson(encodePageBytes(page, tuples, previous, cards));
   return { body, cards };
 }

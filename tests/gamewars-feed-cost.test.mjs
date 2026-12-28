@@ -78,7 +78,7 @@ test("默认页、搜索和翻页只读复用原生首屏的大清单，不替�
     t.diagnostic(`10 x 512 files: default D1 rows_read=${cold.rows} -> ${hot.rows}`);
     assert.equal(hot.reused, 10);
     assert.ok(hot.rows < 100 && cold.rows - hot.rows >= 5120);
-    assert.ok(hot.binds <= 10 * 4 + 2);
+    assert.equal(hot.binds, 10 + 2, "每款清单只占一个绑定，另有两个分页参数");
     const tag = { "If-None-Match": hot.response.etag };
     assert.equal((await get("?limit=10", tag)).response.status, 304);
     const partial = `?limit=6&after=${id(17)}&q=作品&orientation=landscape`;
@@ -88,16 +88,18 @@ test("默认页、搜索和翻页只读复用原生首屏的大清单，不替�
     assert.equal((await get(`?after=${id(20)}`)).binds, 3);
     const original = await get("?limit=20");
     assert.equal(original.reused, 20, "非原生页不能挤掉首屏快照");
+    assert.equal(original.binds, 20 + 2);
     assert.deepEqual(original.response, native.response);
     await f.db.batch([
       f.db.prepare("UPDATE game_publications SET state='unlisted' WHERE id=?").bind(id(1)),
       f.db.prepare("UPDATE game_versions SET total_bytes=513 WHERE id=?").bind(id(2)),
       f.db.prepare("UPDATE game_versions SET title='新标题' WHERE id=?").bind(id(3)),
+      f.db.prepare("UPDATE game_versions SET file_count=511 WHERE id=?").bind(id(4)),
     ]);
     const changed = await get("", tag);
     assert.equal(changed.response.status, 200);
     assert.notEqual(changed.response.etag, hot.response.etag);
-    assert.equal(changed.reused, 8);
+    assert.equal(changed.reused, 7, "下架补位、总字节改变和仅文件数改变都不能复用");
     assert.deepEqual(changed.response, await query(wrapDb(f.db).db, ""));
   } finally {
     await f.dispose();
@@ -128,6 +130,7 @@ test("原生首屏只折叠重复长字段，仍能识别同版本等长变更�
                 const page = await bound.all();
                 reads.push({
                   rows: page.meta.rows_read,
+                  binds: args.length,
                   bound: Buffer.byteLength(JSON.stringify(args)),
                   bytes: Buffer.byteLength(JSON.stringify(page.results)),
                 });
@@ -155,6 +158,7 @@ test("原生首屏只折叠重复长字段，仍能识别同版本等长变更�
     const hot = await get(cold.tag);
     assert.equal(hot.res.status, 304);
     assert.equal(hot.tag, cold.tag);
+    assert.equal(hot.binds, 20 + 2 + 2 + 1, "清单、两个长列、分页和方向筛选");
     assert.equal(await (await get()).res.text(), original);
     t.diagnostic(`D1 hot=${hot.bytes} B, bindings=${hot.bound} B, rows=${hot.rows}`);
     assert.ok(hot.rows <= 168);

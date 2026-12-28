@@ -46,7 +46,7 @@ export function decodeSlices(raw: string, basePlay?: string) {
   );
 }
 
-export function mapFeedRow(row: FeedRow, snapshot?: ManifestSnapshot) {
+export function mapFeedRow(row: FeedRow, snapshot?: ManifestSnapshot, tuples = false) {
   const pubId = row.publication_id;
   const basePlay = `/v1/games/play/${pubId}`;
   const overview = row.overview_clip_json ? JSON.parse(row.overview_clip_json) : null;
@@ -71,20 +71,27 @@ export function mapFeedRow(row: FeedRow, snapshot?: ManifestSnapshot) {
       : null,
     climaxSlices: slices,
     defaultSliceId: String(slices[0]?.id ?? ""),
-    ...manifestFields(row, snapshot),
+    ...manifestFields(row, snapshot, tuples),
     publishedAt: row.published_at,
   };
 }
 
 interface CardInput {
   fields: Record<string, string | number | null>;
+  fieldCount: number;
   smallFiles: string | undefined;
   item: ReturnType<typeof mapFeedRow>;
 }
 
-function sameFields(current: CardInput["fields"], old: CardInput["fields"]) {
-  const keys = Object.keys(current);
-  return keys.length === Object.keys(old).length && keys.every((key) => current[key] === old[key]);
+// 直接核对本次 D1 行。文件另行核对，探针计数不是卡片字段；只在未命中时拷贝投影。
+function sameFields(row: FeedRow & { page_size: number }, old: CardInput) {
+  let count = 0;
+  for (const key in row) {
+    if (key === "files_json" || key === "page_size") continue;
+    if (row[key as keyof FeedRow] !== old.fields[key]) return false;
+    count++;
+  }
+  return count === old.fieldCount;
 }
 
 // 只向 D1 回传能抵消绑定开销的重复原文，每列至多一份；短字段和各不相同的游戏不加参数。
@@ -127,12 +134,11 @@ function completeCard(row: PageRow): row is FeedRow & { page_size: number } {
 }
 
 export function restoreCard(row: PageRow, templates?: ReturnType<typeof cardTemplates>) {
-  if (completeCard(row)) return row;
-  // 两个原值都非 SQL NULL；NULLIF 命中时只能用发起本次异步查询时的绑定值还原。
-  const boot = row.boot_files_json === null ? templates?.boot : row.boot_files_json;
-  const slices = row.slices_json === null ? templates?.slices : row.slices_json;
-  if (boot === undefined || slices === undefined) throw new Error("MISSING_FEED_CARD_TEMPLATE");
-  return { ...row, boot_files_json: boot, slices_json: slices };
+  // 仅填充本次查询独占的行，不拷贝整行或修改快照。两个原列都非 SQL NULL。
+  if (row.boot_files_json === null && templates?.boot) row.boot_files_json = templates.boot;
+  if (row.slices_json === null && templates?.slices) row.slices_json = templates.slices;
+  if (!completeCard(row)) throw new Error("MISSING_FEED_CARD_TEMPLATE");
+  return row;
 }
 
 // 仅保留最近已编码首屏的输入，不持有大清单的 D1 原文或对更早一代的引用。
@@ -142,26 +148,28 @@ export function nativeCards(previous?: {
 }) {
   const inputs = new Map<string, CardInput>();
   function mapRow(row: FeedRow & { page_size: number }, snapshot?: ManifestSnapshot) {
-    const { files_json, page_size: _size, ...fields } = row;
     const old = previous?.inputs.get(row.publication_id);
     // SQL 返回 NULL 仅代表命中本次查询捕获的文件快照，它可能与编码页来自不同代。
     if (
       old &&
-      (files_json === null
+      (row.files_json === null
         ? old.item.files && snapshot?.get(row.publication_id)?.files === old.item.files
-        : files_json !== undefined && files_json === old.smallFiles) &&
-      sameFields(fields, old.fields)
+        : row.files_json !== undefined && row.files_json === old.smallFiles) &&
+      sameFields(row, old)
     ) {
       inputs.set(row.publication_id, old);
       return old.item;
     }
-    const item = mapFeedRow(row, snapshot);
+    const { files_json, page_size: _size, ...fields } = row;
+    const item = mapFeedRow(row, snapshot, true);
     const smallFiles = row.file_count < MIN_REUSED_FILES ? (files_json ?? undefined) : undefined;
-    const units = Object.values(fields).reduce<number>(
+    const values = Object.values(fields);
+    const units = values.reduce<number>(
       (n, v) => n + (typeof v === "string" ? v.length : 0),
       smallFiles?.length ?? 0,
     );
-    if (units <= 64 * 1024) inputs.set(row.publication_id, { fields, smallFiles, item });
+    if (units <= 64 * 1024)
+      inputs.set(row.publication_id, { fields, fieldCount: values.length, smallFiles, item });
     return item;
   }
   return { inputs, mapRow, templates: previous?.templates };

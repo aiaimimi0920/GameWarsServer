@@ -18,16 +18,28 @@ interface FileRow {
   files_json?: string | null;
 }
 
-// 仅 D1 内部使用定长元组，避免每页重复传输、转义上万组字段名。
-function feedFiles(raw: string) {
-  const files: [string, string, number][] = JSON.parse(raw);
+type FileTuple = [path: string, sha256: string, size: number];
+type ObjectFile = { path: string; sha256: string; size: number };
+type Files = readonly FileTuple[] | readonly ObjectFile[];
+
+function asObjects(files: readonly FileTuple[]) {
   return files.map(([path, sha256, size]) => ({ path, sha256, size }));
+}
+
+function isTupleList(files: Files): files is readonly FileTuple[] {
+  return Array.isArray(files[0]);
+}
+
+// 原生快照始终保留 D1 元组。仅在实际输出对象格式时展开，已从旧格式边缘正文解析的卡不必再转。
+export function objectCard<T extends { files?: Files }>(item: T) {
+  const { files } = item;
+  return files && isTupleList(files) ? { ...item, files: asObjects(files) } : item;
 }
 
 interface Manifest {
   version: string;
-  bytes: number;
-  files: Readonly<ReturnType<typeof feedFiles>>;
+  matchKey: string;
+  files: readonly FileTuple[];
 }
 
 // 每个 DB 绑定只保留最近一个原生首屏，最多 20 × 512 项。异步查询始终捕获自己的旧快照。
@@ -44,16 +56,14 @@ export function manifestFileHint(db: D1Database, pubId: string, path: string) {
     const mid = (lo + hi) >>> 1;
     const file = entry.files[mid];
     if (!file) return;
-    if (file.path === path) {
+    const [key, sha256, size] = file;
+    if (key === path) {
       // 与创建版本时使用同一 MIME 表；未知历史类型仍从 D1 读取。
       const mime = knownGameContentType(path);
       if (!mime) return;
-      return {
-        versionId: entry.version,
-        file: { sha256: file.sha256, size: file.size, content_type: mime },
-      };
+      return { versionId: entry.version, file: { sha256, size, content_type: mime } };
     }
-    if (file.path < path) lo = mid + 1;
+    if (key < path) lo = mid + 1;
     else hi = mid;
   }
 }
@@ -87,33 +97,36 @@ export function manifestQuery(
   if (!snapshot?.size) return { sql: FEED_FILES_SQL, args: [], snapshot };
   const args = [];
   for (const [id, entry] of snapshot) {
-    // 小清单仅用于启动路径查找，刷新首屏时仍让 D1 直接返回，避免多付四个绑定参数。
+    // 小清单仅用于启动路径查找，刷新首屏时仍让 D1 直接返回。
     // 首屏按发布 ID 升序保存。跳过游标以前的 UUID；筛选造成不命中时由同一查询回表。
     if ("publicationId" in selection ? id !== selection.publicationId : id <= selection.after)
       continue;
     if (entry.files.length < MIN_REUSED_FILES) continue;
-    args.push(id, entry.version, entry.files.length, entry.bytes);
-    if ("limit" in selection && args.length >= selection.limit * 4) break;
+    args.push(entry.matchKey);
+    if ("limit" in selection && args.length >= selection.limit) break;
   }
   if (!args.length) return { sql: FEED_FILES_SQL, args, snapshot };
-  // 最多 80 个绑定参数。仅在已通过当前发布条件的页内跳过匹配版本的相关子查询。
-  const pairs = Array(args.length / 4)
-    .fill("(?,?,?,?)")
-    .join(",");
-  const sql = `CASE WHEN (page.publication_id,page.version_id,page.file_count,page.total_bytes)
-    IN (VALUES ${pairs}) THEN NULL ELSE ${FEED_FILES_SQL} END`;
+  // 两个 UUID 和两个有界整数按完整 JSON 元组比较，不截断或哈希。标量 IN 每款只绑定一次，
+  // 且只在本次已通过发布条件的页内执行。编码不一致时同一条查询回表。
+  const keys = Array(args.length).fill("?").join(",");
+  const sql = `CASE WHEN json_array(page.publication_id,page.version_id,page.file_count,page.total_bytes)
+    IN (${keys}) THEN NULL ELSE ${FEED_FILES_SQL} END`;
   return { sql, args, snapshot };
 }
 
 export function manifestFields(
   row: FileRow,
   snapshot?: ManifestSnapshot,
-): { files?: Manifest["files"] } {
+  tuples = false,
+): { files?: Files } {
   if (row.files_json === undefined) return {};
-  if (row.files_json !== null) return { files: feedFiles(row.files_json) };
+  if (row.files_json !== null) {
+    const files: FileTuple[] = JSON.parse(row.files_json);
+    return { files: tuples ? files : asObjects(files) };
+  }
   const cached = snapshot?.get(row.publication_id);
   if (!cached || cached.version !== row.version_id) throw new Error("MISSING_FEED_MANIFEST");
-  return { files: cached.files };
+  return { files: tuples ? cached.files : asObjects(cached.files) };
 }
 
 interface FeedItem {
@@ -121,7 +134,7 @@ interface FeedItem {
   versionId: string;
   fileCount: number;
   totalBytes: number;
-  files?: Manifest["files"];
+  files?: Files;
 }
 
 export function rememberManifests(db: D1Database, items: FeedItem[], snapshot?: ManifestSnapshot) {
@@ -130,8 +143,26 @@ export function rememberManifests(db: D1Database, items: FeedItem[], snapshot?: 
   const next = new Map<string, Manifest>();
   for (const item of items) {
     const { files, fileCount } = item;
-    if (!files?.length || files.length !== fileCount || fileCount > MAX_GAME_FILE_COUNT) continue;
-    next.set(item.publicationId, { version: item.versionId, bytes: item.totalBytes, files });
+    if (
+      !files?.length ||
+      files.length !== fileCount ||
+      fileCount > MAX_GAME_FILE_COUNT ||
+      !isTupleList(files)
+    )
+      continue;
+    const { publicationId, versionId, totalBytes } = item;
+    const cached = snapshot?.get(publicationId);
+    // files 仅在 D1 已核对完整四元组时才会复用同一数组。
+    next.set(
+      publicationId,
+      cached?.files === files
+        ? cached
+        : {
+            version: versionId,
+            matchKey: JSON.stringify([publicationId, versionId, fileCount, totalBytes]),
+            files,
+          },
+    );
   }
   previous.set(db, next);
 }

@@ -9,6 +9,17 @@ const MAX_IF_NONE_MATCH_LENGTH = 512;
 const INTERNAL_FRESH_UNTIL = "X-Edge-Fresh-Until";
 const INTERNAL_DOWNSTREAM_CC = "X-Downstream-Cache-Control";
 
+// 只为原生客户端的四个固定 URL 分桶。内部键不属于公开路由，不能由查询参数伪造。
+const NATIVE_FEED_QUERIES = [
+  "?limit=20",
+  "?limit=20&orientation=landscape",
+  "?limit=20&orientation=portrait",
+  "?limit=20&orientation=adaptive",
+];
+export const tupleFeedPaths: ReadonlyMap<string, string> = new Map(
+  NATIVE_FEED_QUERIES.map((query) => [query, `/v1/games/feed/.tuples-v1${query}`]),
+);
+
 export function parseEdgeTtl(raw: string | undefined, maxSeconds: number): number {
   if (!raw) return 0;
   const parsed = Number(raw);
@@ -46,7 +57,7 @@ export function ifNoneMatch(request: Request, etag: string): boolean {
   if (!["GET", "HEAD"].includes(request.method)) return false;
   const header = request.headers.get("if-none-match");
   if (!header || header.length > MAX_IF_NONE_MATCH_LENGTH) return false;
-  if (header.trim() === "*") return true;
+  if (header === etag || header.trim() === "*") return true;
   const target = normalizeTag(etag);
   let current = "";
   let inQuotes = false;
@@ -88,6 +99,14 @@ export class PublicJsonBody {
   }
 }
 
+// 已重新核实源数据，且标签来自该表示之前编码的完整正文。仅无边缘填充的条件请求可省去再编码。
+export class RevalidatedJson {
+  constructor(
+    readonly etag: string,
+    readonly encode: () => Promise<PublicJsonBody>,
+  ) {}
+}
+
 interface PublicJson extends PublicJsonBody {
   cacheControl: string;
 }
@@ -101,16 +120,14 @@ interface Flight {
 const flights = new Map<string, Flight>();
 const MAX_FLIGHTS = 32;
 
-async function encodePublicJson(
-  load: () => Promise<unknown>,
-  cacheControl: string,
-): Promise<PublicJson> {
-  const value = await load();
-  const body = value instanceof PublicJsonBody ? value : await PublicJsonBody.encode(value);
+async function encodePublicJson(value: unknown, cacheControl: string): Promise<PublicJson> {
+  const resolved = value instanceof RevalidatedJson ? await value.encode() : value;
+  const body =
+    resolved instanceof PublicJsonBody ? resolved : await PublicJsonBody.encode(resolved);
   return { bytes: body.bytes, etag: body.etag, cacheControl };
 }
 
-function publicHeaders(data: PublicJson) {
+function publicHeaders(data: Pick<PublicJson, "etag" | "cacheControl">) {
   return new Headers({
     "Content-Type": "application/json",
     "Cache-Control": data.cacheControl,
@@ -148,7 +165,7 @@ function fill(
 ) {
   const existing = flights.get(key.url);
   if (existing) return existing.result;
-  const flight: Flight = { result: encodePublicJson(load, cacheControl) };
+  const flight: Flight = { result: load().then((value) => encodePublicJson(value, cacheControl)) };
   flights.set(key.url, flight);
   const done = flight.result
     .then(async (data) => {
@@ -177,16 +194,23 @@ export async function withPublicEdgeCache(
   ctx?: ExecutionContext,
   cacheControl = "public, max-age=5, s-maxage=60, stale-while-revalidate=300",
   project?: JsonProjection,
+  cacheUrl = request.url,
 ): Promise<Response> {
   const cache =
     freshSeconds > 0 && ["GET", "HEAD"].includes(request.method) ? defaultEdgeCache() : null;
-  if (!cache) return serveJson(request, await encodePublicJson(load, cacheControl), project);
-  const key = new Request(request.url);
+  if (!cache) {
+    const value = await load();
+    if (value instanceof RevalidatedJson && ifNoneMatch(request, value.etag)) {
+      return notModified(publicHeaders({ etag: value.etag, cacheControl }));
+    }
+    return serveJson(request, await encodePublicJson(value, cacheControl), project);
+  }
+  const key = new Request(cacheUrl);
   const hit = await cache.match(key);
   if (!hit) {
     const data =
       flights.size >= MAX_FLIGHTS && !flights.has(key.url)
-        ? await encodePublicJson(load, cacheControl)
+        ? await encodePublicJson(await load(), cacheControl)
         : await fill(cache, key, freshSeconds, load, cacheControl, ctx);
     return serveJson(request, data, project, true);
   }
@@ -238,10 +262,8 @@ export async function maybePurgePublicEdgeCache(
       "/v1/games/feed",
       "/v1/games/feed?limit=1",
       "/v1/games/feed?limit=10",
-      "/v1/games/feed?limit=20",
-      "/v1/games/feed?limit=20&orientation=landscape",
-      "/v1/games/feed?limit=20&orientation=portrait",
-      "/v1/games/feed?limit=20&orientation=adaptive",
+      ...NATIVE_FEED_QUERIES.map((query) => `/v1/games/feed${query}`),
+      ...tupleFeedPaths.values(),
       "/v1/games/feed?limit=10&orientation=landscape",
       "/v1/games/feed?limit=10&orientation=portrait",
       "/v1/games/feed?limit=10&view=cards",
