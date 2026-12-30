@@ -77,16 +77,6 @@ export function forgetManifest(db: D1Database, pubId: string, versionId: string)
   previous.set(db, next);
 }
 
-export function isNativeFirstPage(url: URL) {
-  const params = url.searchParams;
-  return (
-    params.get("limit") === "20" &&
-    !params.has("view") &&
-    !params.get("after") &&
-    !params.get("q")?.trim()
-  );
-}
-
 export const MIN_REUSED_FILES = 8;
 
 export function manifestQuery(

@@ -96,14 +96,14 @@ function sameFields(row: FeedRow & { page_size: number }, old: CardInput) {
 
 // 只向 D1 回传能抵消绑定开销的重复原文，每列至多一份；短字段和各不相同的游戏不加参数。
 function repeatedField(
-  inputs: ReadonlyMap<string, CardInput>,
+  inputs: readonly (CardRow | CardInput["fields"])[],
   key: "boot_files_json" | "slices_json",
 ) {
-  if (inputs.size < 3) return;
+  if (inputs.length < 3) return;
   const counts = new Map<string, number>();
   let best: string | undefined;
   let saved = 0;
-  for (const { fields } of inputs.values()) {
+  for (const fields of inputs) {
     const value = fields[key];
     if (typeof value !== "string" || value.length < 512 || value.length > 16 * 1024) continue;
     const count = (counts.get(value) ?? 0) + 1;
@@ -116,24 +116,31 @@ function repeatedField(
   return best;
 }
 
-export function cardTemplates(inputs: ReadonlyMap<string, CardInput>) {
+export function cardTemplates(inputs: ReadonlyMap<string, CardInput> | CardRow[]) {
+  const rows = Array.isArray(inputs)
+    ? inputs
+    : Array.from(inputs.values(), (input) => input.fields);
   return {
-    boot: repeatedField(inputs, "boot_files_json"),
-    slices: repeatedField(inputs, "slices_json"),
+    boot: repeatedField(rows, "boot_files_json"),
+    slices: repeatedField(rows, "slices_json"),
   };
 }
 
-export type PageRow = Omit<FeedRow, "boot_files_json" | "slices_json"> & {
-  page_size: number;
+export type CardRow = Omit<FeedRow, "boot_files_json" | "slices_json"> & {
   boot_files_json: string | null;
   slices_json: string | null;
 };
 
-function completeCard(row: PageRow): row is FeedRow & { page_size: number } {
+export type PageRow = CardRow & { page_size: number };
+
+function completeCard(row: CardRow): row is FeedRow {
   return typeof row.boot_files_json === "string" && typeof row.slices_json === "string";
 }
 
-export function restoreCard(row: PageRow, templates?: ReturnType<typeof cardTemplates>) {
+export function restoreCard<T extends CardRow>(
+  row: T,
+  templates?: ReturnType<typeof cardTemplates>,
+) {
   // 仅填充本次查询独占的行，不拷贝整行或修改快照。两个原列都非 SQL NULL。
   if (row.boot_files_json === null && templates?.boot) row.boot_files_json = templates.boot;
   if (row.slices_json === null && templates?.slices) row.slices_json = templates.slices;

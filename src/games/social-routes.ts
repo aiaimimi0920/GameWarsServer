@@ -1,5 +1,10 @@
 import { exactFields, HttpError, json, readJson, uuid } from "../http";
-import { parseEdgeTtl, type TrafficCacheEnv, withPublicEdgeCache } from "../traffic/cache";
+import {
+  parseEdgeTtl,
+  purgePublicPages,
+  type TrafficCacheEnv,
+  withPublicEdgeCache,
+} from "../traffic/cache";
 import { cardsRequested } from "./records";
 import {
   creatorWorks,
@@ -76,18 +81,30 @@ export async function publicGameSocialRoutes(
     if (!isCreatorId(id)) throw new HttpError(404, "NOT_FOUND");
     const { after, limit } = page(url);
     const authorTtl = parseEdgeTtl(env?.PUBLIC_EDGE_CACHE_SECONDS, 60);
+    // 校验后再归一化。显式默认值和不同参数顺序复用相同的公开页及回源任务。
+    const query = new URLSearchParams();
+    if (after) query.set("after", after);
+    if (limit !== 20) query.set("limit", String(limit));
+    url.search = query.toString();
     return withPublicEdgeCache(
       request,
       authorTtl,
       () => creatorWorks(db, id, after, limit),
       ctx,
       SOCIAL_CACHE_CONTROL,
+      undefined,
+      url.href,
     );
   }
   return null;
 }
 
-export async function privateGameSocialRoutes(request: Request, db: D1Database, principal: string) {
+export async function privateGameSocialRoutes(
+  request: Request,
+  db: D1Database,
+  principal: string,
+  ctx?: ExecutionContext,
+) {
   const url = new URL(request.url);
   const { pathname } = url;
   if (pathname === "/v1/me/game-creator") {
@@ -108,6 +125,8 @@ export async function privateGameSocialRoutes(request: Request, db: D1Database, 
         throw new HttpError(400, "INVALID_CREATOR_PROFILE");
       }
       const creator = await updateCreator(db, principal, body.displayName.trim(), body.bio.trim());
+      if (creator)
+        await purgePublicPages(url.origin, { kind: "profile", creatorId: creator.id }, ctx);
       return json({ creator });
     }
   }
@@ -127,7 +146,17 @@ export async function privateGameSocialRoutes(request: Request, db: D1Database, 
       const body = await readJson(request);
       exactFields(body, ["enabled"]);
       if (typeof body.enabled !== "boolean") throw new HttpError(400, "INVALID_GAME_SOCIAL_STATE");
-      return json(await setGameSocial(db, id, principal, kind, body.enabled));
+      const updated = await setGameSocial(db, id, principal, kind, body.enabled);
+      await purgePublicPages(
+        url.origin,
+        {
+          kind: "social",
+          pubId: id,
+          creatorId: kind === "follow" ? updated.creator.id : null,
+        },
+        ctx,
+      );
+      return json(updated);
     }
     throw new HttpError(404, "NOT_FOUND");
   }

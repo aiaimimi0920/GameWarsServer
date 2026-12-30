@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fixture } from "./fixture.mjs";
-import { checkSuccessorOrder } from "./library-successor.mjs";
+import { checkLargeCreator, checkSuccessorOrder } from "./library-successor.mjs";
 import { wrapDb } from "./perf-harness.mjs";
 import { hostWorker } from "./worker-fixture.mjs";
 
@@ -281,6 +281,11 @@ async function checkSmallAndLastPages(f, worker, db, reads, id, t) {
   await relocate(1192, 1501);
   const costs = {};
   for (const [name, filter, pages] of [
+    // 首项、末项、游标后的缺口都可补齐；有两个缺口时即使补位项可用也不能误报后继。
+    ["first-gap", "g.rowid BETWEEN 2 AND 130", [[0, 1, [2], 2, 50]]],
+    ["probe-gap", "g.rowid <> 4 AND g.rowid <= 130", [[0, 3, [1, 2, 3], 3, 75]]],
+    ["cursor-gap", "g.rowid <> 102 AND g.rowid <= 130", [[100, 2, [101, 103], 103, 60]]],
+    ["two-gaps", "g.rowid IN (1, 4)", [[0, 2, [1, 4], null, 80]]],
     [
       "spaced",
       "g.rowid % 12 = 4 AND g.rowid <= 1200",
@@ -381,32 +386,7 @@ async function checkDistributed(f, worker, db, reads, id, t, stale = false) {
   assert.equal(reads.length, 1);
   const rows = reads.pop();
   t.diagnostic(`${principal} rows_read: ${rows}`);
-  assert.ok(rows < (stale ? 400 : 900), `${principal}: ${rows}`);
-}
-
-// 第 301 项是缺口，但 302、303 足以补齐本页和探针。不能为此排序该作者的全部作品。
-async function checkLargeCreator(f, worker, db, reads, id, t) {
-  const headers = { authorization: `Bearer ${await f.token("user:sparse")}` };
-  const url = `https://gamewars.test/v1/me/game-social?kind=follow&limit=2&after=${id(299)}&view=cards`;
-  const costs = [];
-  for (const last of [303, 1203]) {
-    await f.db
-      .prepare("UPDATE games SET owner='author-1500' WHERE id BETWEEN ? AND ?")
-      .bind(id(302), id(last))
-      .run();
-    const res = await worker.fetch(new Request(url, { headers }), { ...f.env, DB: db });
-    assert.equal(res.status, 200);
-    const page = await res.json();
-    assert.deepEqual(
-      page.items.map((item) => item.publicationId),
-      [id(300), id(302)],
-    );
-    assert.equal(page.nextAfter, id(302));
-    assert.equal(reads.length, 1);
-    costs.push(reads.pop());
-  }
-  t.diagnostic(`large creator rows_read: ${costs.join(", ")}`);
-  assert.ok(costs[0] < 1000 && costs[1] <= costs[0] + 10, `unbounded expansion: ${costs}`);
+  assert.ok(rows < (stale ? 70 : 900), `${principal}: ${rows}`);
 }
 
 async function checkEmptyCreators(f, worker, db, reads, id, t) {

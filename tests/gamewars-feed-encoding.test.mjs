@@ -184,10 +184,13 @@ test("首屏部分变动只编码变更卡；不同增量请求直接取各自�
     const updated = await reference();
     assert.notEqual(initial, updated);
     const encoded = new Set();
+    let manifestRows = 0;
     let wholeDeltas = 0;
     const record = (value) => {
+      if (Array.isArray(value) && value.length === 512) manifestRows += value.length;
       for (const item of Array.isArray(value?.items) ? value.items : [value]) {
-        if (item?.files?.length === 512) encoded.add(item.publicationId);
+        if (item?.fileCount === 512 && !item.filesUnchanged) encoded.add(item.publicationId);
+        if (item?.files?.length === 512) manifestRows += item.files.length;
       }
     };
     JSON.stringify = (value, ...rest) => {
@@ -204,8 +207,9 @@ test("首屏部分变动只编码变更卡；不同增量请求直接取各自�
     const changed = await get({ "If-None-Match": tagOf(initial) });
     assert.equal(await changed.text(), updated);
     assert.equal(changed.headers.get("ETag"), tagOf(updated));
-    t.diagnostic(`1 changed card: encoded ${encoded.size} full cards`);
+    t.diagnostic(`1 changed card: encoded ${encoded.size} card headers`);
     assert.deepEqual([...encoded], [b.pubId]);
+    assert.equal(manifestRows, 0);
     encoded.clear();
     for (const known of [[a], [b, c], [c], [a, b, c], [a, b, c, tiny]]) {
       const response = await get({
@@ -225,6 +229,7 @@ test("首屏部分变动只编码变更卡；不同增量请求直接取各自�
     }
     assert.equal(await (await get()).text(), updated);
     assert.equal(encoded.size, 0);
+    assert.equal(manifestRows, 0);
     // 仅剩小清单或所有清单都已裁剪时，不再逐卡分配缓冲区。
     assert.equal(wholeDeltas, 2);
   } finally {

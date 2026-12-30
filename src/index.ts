@@ -9,7 +9,7 @@ import { naccountIdentity } from "./identity/naccount-session";
 import { observeResponse } from "./operations/events";
 import { gameReadiness, readiness, type StorageEnv } from "./operations/readiness";
 import { scheduledWork } from "./operations/scheduled";
-import { maybePurgePublicEdgeCache, type TrafficCacheEnv } from "./traffic/cache";
+import type { TrafficCacheEnv } from "./traffic/cache";
 import { enforceTrafficGuard, RateLimitError, type TrafficLimitEnv } from "./traffic/rate-limit";
 import { webRoutes } from "./web/routes";
 
@@ -31,7 +31,6 @@ export default {
     let response: Response;
     try {
       response = await route(request, env, ctx);
-      await maybePurgePublicEdgeCache(request, response, ctx, env.DB);
     } catch (error) {
       if (error instanceof RateLimitError) {
         response = json({ error: error.code }, error.status);
@@ -78,7 +77,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext): Promis
     : await authenticate(request, env);
   if (request.method === "GET" && path === "/v1/me") return json({ principal });
 
-  const privateSocial = await privateGameSocialRoutes(request, env.DB, principal);
+  const privateSocial = await privateGameSocialRoutes(request, env.DB, principal, ctx);
   if (privateSocial) return privateSocial;
   const gameResponse = await authenticatedGameRoutes(request, env, principal, ctx);
   if (gameResponse) return gameResponse;

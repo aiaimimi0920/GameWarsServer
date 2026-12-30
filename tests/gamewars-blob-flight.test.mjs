@@ -32,14 +32,14 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
       ...edge.cache,
       async match(req) {
         const hit = await edge.cache.match(req);
-        if (!hit && ++misses === 8) gate.resolve();
-        if (!hit && misses === 9) setImmediate(middle.resolve);
+        if (!hit) misses++;
         return hit;
       },
     };
     const started = Promise.withResolvers();
     const env = {
       ...f.env,
+      DB: afterPublicationChecks(f.db, 8, gate.resolve),
       OBJECTS: {
         async get(key, options) {
           reads.push(options?.range?.length ?? html.length);
@@ -62,10 +62,10 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
         },
       },
     };
-    const load = (pub) =>
+    const load = (pub, target = env) =>
       worker.fetch(
         new Request(url(pub), { headers: { Range: `bytes=0-${length - 1}` } }),
-        env,
+        target,
         ctx,
       );
     await withFixedLengthStreamShim(() =>
@@ -76,7 +76,7 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
         const first = await leader;
         assert.equal(first.status, 206);
         // R2 已给出响应头，首窗还没收完；晚到的读者应加入已有副本。
-        followers.push(load(b));
+        followers.push(load(b, { ...env, DB: afterPublicationChecks(f.db, 1, middle.resolve) }));
         const cancelled = first.body.cancel();
         for (const res of await Promise.all(followers)) {
           assert.equal(res.status, 206);
@@ -87,8 +87,10 @@ test("并发冷首窗跨发布共用一次回源，首个读者取消不阻塞�
         await cancelled;
         assert.equal(await drain(), 0);
         t.diagnostic(
-          `9 prefix misses: R2 GET=${reads.length}, requested bytes=${reads.reduce((a, b) => a + b, 0)}`,
+          `9 prefixes: match misses=${misses}, R2 GET=${reads.length}, requested bytes=${reads.reduce((a, b) => a + b, 0)}`,
         );
+        assert.equal(misses, 1);
+        assert.equal(env.DB.checks, 8);
         assert.deepEqual(reads, [html.length]);
         assert.equal(edge.stats().puts, 1);
         await f.db
@@ -131,19 +133,19 @@ test("首窗不串桶、不串区间，共享的 404 不残留", { timeout: 1500
         return f.bucket.get(key, options);
       },
     };
+    const DB = afterPublicationChecks(f.db, 4, gate.resolve);
     let matches = 0;
     const cache = {
       ...edge.cache,
       async match(req) {
-        const hit = await edge.cache.match(req);
-        if (++matches === 4) gate.resolve();
-        return hit;
+        matches++;
+        return edge.cache.match(req);
       },
     };
     const load = (length = 16384, objects = bucket) =>
       worker.fetch(
         new Request(url(pub), { headers: { Range: `bytes=0-${length - 1}` } }),
-        { ...f.env, OBJECTS: objects },
+        { ...f.env, DB, OBJECTS: objects },
         ctx,
       );
     await withFixedLengthStreamShim(() =>
@@ -159,6 +161,8 @@ test("首窗不串桶、不串区间，共享的 404 不残留", { timeout: 1500
           (await Promise.all([first, joined])).map((r) => r.status),
           [404, 404],
         );
+        assert.equal(DB.checks, 4);
+        assert.equal(matches, 4, "共享失败的跟随者只补查一次缓存");
         assert.equal(await drain(), 0);
         assert.equal(edge.stats().puts, 0);
         const retry = await load();

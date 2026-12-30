@@ -1,5 +1,5 @@
-import { HttpError, json } from "../http";
-import { bytesToHex } from "../traffic/cache";
+import { HttpError, json, uuid } from "../http";
+import { bytesToHex, defaultEdgeCache, purgePublicPages } from "../traffic/cache";
 import { fingerprintOf, type Receipt, sha256Hex, validateIdempotencyKey } from "./mutations";
 import { mayReadReview, type ReviewConfig, reviewers } from "./policy";
 import { getGameVersionDetail, isMissingGamesTable } from "./records";
@@ -189,12 +189,47 @@ export async function reviewGameVersion(
   return getGameVersionDetail(db, config, versionId, principal);
 }
 
+type PublicationReceipt = Receipt & { creatorId: string | null };
+
+// 发布和下架都已校验 principal 是游戏所有者。只在读取成功回执时按唯一 owner 查作者，
+// 不修改持久化回执；并发首次发布和幂等重放必须使用事务实际返回的发布 ID。
+function publicationReceipt(db: D1Database, principal: string, key: string) {
+  const creator = defaultEdgeCache()
+    ? "CASE WHEN status = 200 THEN (SELECT id FROM game_creators WHERE owner = mutation_requests.principal) END"
+    : "NULL";
+  return db
+    .prepare(`SELECT fingerprint, status, response, ${creator} AS creatorId
+    FROM mutation_requests WHERE principal = ? AND request_key = ?`)
+    .bind(principal, key);
+}
+
+async function publicationResponse(
+  receipt: PublicationReceipt | undefined,
+  fingerprint: string,
+  origin: string,
+) {
+  if (!receipt) throw new Error("MISSING_MUTATION_RECEIPT");
+  if (receipt.fingerprint !== fingerprint) throw new HttpError(409, "IDEMPOTENCY_CONFLICT");
+  const body = JSON.parse(receipt.response);
+  if (receipt.status === 200) {
+    if (typeof body?.id !== "string" || !uuid.test(body.id))
+      throw new Error("INVALID_PUBLICATION_RECEIPT");
+    await purgePublicPages(origin, {
+      kind: "publication",
+      pubId: body.id,
+      creatorId: receipt.creatorId,
+    });
+  }
+  return json(body, receipt.status);
+}
+
 export async function publishGameVersion(
   db: D1Database,
   principal: string,
   key: string,
   versionId: string,
   expectedRevision: number,
+  origin: string,
 ): Promise<Response> {
   validateIdempotencyKey(key);
   const v = await db
@@ -229,7 +264,7 @@ export async function publishGameVersion(
   const nowIso = new Date(now).toISOString();
   const gate = "EXISTS (SELECT 1 FROM mutation_requests WHERE operation_id = ? AND status = 200)";
 
-  const results = await db.batch<Receipt>([
+  const results = await db.batch<PublicationReceipt>([
     db
       .prepare(
         `INSERT INTO mutation_requests
@@ -274,16 +309,9 @@ export async function publishGameVersion(
          FROM game_publications WHERE game_id = ? AND ${gate}`,
       )
       .bind(operation, principal, now, v.game_id, operation),
-    db
-      .prepare(
-        "SELECT fingerprint, status, response FROM mutation_requests WHERE principal = ? AND request_key = ?",
-      )
-      .bind(principal, key),
+    publicationReceipt(db, principal, key),
   ]);
-  const receipt = results.at(-1)?.results[0];
-  if (!receipt) throw new Error("MISSING_MUTATION_RECEIPT");
-  if (receipt.fingerprint !== fingerprint) throw new HttpError(409, "IDEMPOTENCY_CONFLICT");
-  return json(JSON.parse(receipt.response), receipt.status);
+  return publicationResponse(results.at(-1)?.results[0], fingerprint, origin);
 }
 
 export async function unlistGamePublication(
@@ -292,6 +320,7 @@ export async function unlistGamePublication(
   key: string,
   pubId: string,
   expectedRevision: number,
+  origin: string,
 ): Promise<Response> {
   validateIdempotencyKey(key);
   const pub = await db
@@ -310,7 +339,7 @@ export async function unlistGamePublication(
   const nowIso = new Date(now).toISOString();
   const gate = "EXISTS (SELECT 1 FROM mutation_requests WHERE operation_id = ? AND status = 200)";
 
-  const results = await db.batch<Receipt>([
+  const results = await db.batch<PublicationReceipt>([
     db
       .prepare(
         `INSERT INTO mutation_requests
@@ -347,14 +376,7 @@ export async function unlistGamePublication(
          FROM game_publications WHERE id = ? AND ${gate}`,
       )
       .bind(operation, principal, now, pubId, operation),
-    db
-      .prepare(
-        "SELECT fingerprint, status, response FROM mutation_requests WHERE principal = ? AND request_key = ?",
-      )
-      .bind(principal, key),
+    publicationReceipt(db, principal, key),
   ]);
-  const receipt = results.at(-1)?.results[0];
-  if (!receipt) throw new Error("MISSING_MUTATION_RECEIPT");
-  if (receipt.fingerprint !== fingerprint) throw new HttpError(409, "IDEMPOTENCY_CONFLICT");
-  return json(JSON.parse(receipt.response), receipt.status);
+  return publicationResponse(results.at(-1)?.results[0], fingerprint, origin);
 }

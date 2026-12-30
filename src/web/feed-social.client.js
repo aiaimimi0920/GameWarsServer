@@ -272,6 +272,7 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
 
   let activePublicationId = "";
   let socialKey = "";
+  let frame = null;
   let reading = null;
   let generation = 0;
   let updating = false;
@@ -399,12 +400,21 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
     }
   });
 
-  async function syncPublication(publicationId, force = false) {
-    const nextId = publicationId || "";
-    const cacheKey = `${identityGeneration()}:${nextId}`;
-    if (!force && nextId && cacheKey === socialKey) return;
-    const current = ++generation;
+  function invalidate() {
+    generation += 1;
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame = null;
     reading?.abort();
+    reading = null;
+    socialKey = "";
+  }
+
+  async function syncPublication(publicationId, force = false, switching = false) {
+    const nextId = publicationId || "";
+    const identity = identityGeneration();
+    const cacheKey = `${identity}:${nextId}`;
+    if (!force && nextId && cacheKey === socialKey) return;
+    invalidate();
     activePublicationId = nextId;
     socialKey = cacheKey;
     updating = false;
@@ -417,6 +427,19 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
       creatorLine.textContent = "暂无作品";
       return;
     }
+    // 分享目标与按钮禁用态立即生效，只有社交 GET 合并到本帧最后一款。
+    if (switching) {
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        if (document.hidden || identityGeneration() !== identity) socialKey = "";
+        else void readSocial(generation);
+      });
+      return;
+    }
+    return readSocial(generation);
+  }
+
+  async function readSocial(current) {
     reading = new AbortController();
     const { signal } = reading;
     try {
@@ -450,11 +473,6 @@ export function createSocialCard({ status, getCurrentClip, onSelectPublication }
   return {
     element: card,
     syncPublication,
-    invalidate() {
-      generation += 1;
-      reading?.abort();
-      reading = null;
-      socialKey = "";
-    },
+    invalidate,
   };
 }

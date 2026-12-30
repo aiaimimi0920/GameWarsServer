@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fixture } from "./fixture.mjs";
 import {
+  afterPublicationChecks,
   makeExecCtx,
   makeMemoryEdgeCache,
   seedPublishedWithHtml,
@@ -39,11 +40,12 @@ test("并发不同子区间复用覆盖它们的首窗或续窗，不扩大回�
       const cache = {
         ...edge.cache,
         async match() {
-          if (++misses === 8) setImmediate(gate.resolve);
+          misses++;
         },
       };
       const env = {
         ...f.env,
+        DB: afterPublicationChecks(f.db, 8, gate.resolve),
         OBJECTS: {
           async get(key, opts) {
             reads.push(opts?.range ?? null);
@@ -70,6 +72,8 @@ test("并发不同子区间复用覆盖它们的首窗或续窗，不扩大回�
           );
           await Promise.all([leader, ...followers]);
           assert.equal(await drain(), 0);
+          assert.equal(env.DB.checks, 8);
+          assert.equal(misses, 1);
           assert.equal(edge.stats().puts, 1);
           t.diagnostic(
             `8 nested offset=${offset}: R2 GET=${reads.length}, requested bytes=${reads.reduce((n, r) => n + (r?.length ?? html.length), 0)}`,
@@ -295,7 +299,7 @@ test("续窗隔离偏移、长度和桶；共享 404 后重试，完成后不保
     let misses = 0;
     const cache = {
       async match() {
-        if (++misses === 5) setImmediate(gate.resolve);
+        misses++;
       },
       async put(_, res) {
         await res.body.cancel();
@@ -304,6 +308,7 @@ test("续窗隔离偏移、长度和桶；共享 404 后重试，完成后不保
     const reads = [];
     const env = {
       ...f.env,
+      DB: afterPublicationChecks(f.db, 5, gate.resolve),
       OBJECTS: {
         async get(key, options) {
           if (!options) return null;
@@ -316,7 +321,7 @@ test("续窗隔离偏移、长度和桶；共享 404 后重试，完成后不保
         },
       },
     };
-    const other = { ...f.env, OBJECTS: f.bucket };
+    const other = { ...env, OBJECTS: f.bucket };
     const seek = (range, source = env) => load(worker, pub, source, ctx, range);
     await withMockCaches(cache, async () => {
       const range = "bytes=16384-32767";
@@ -334,6 +339,8 @@ test("续窗隔离偏移、长度和桶；共享 404 后重试，完成后不保
       assert.equal(await c.text(), html.slice(32768, 49152));
       assert.equal(await d.text(), html.slice(16384, 32769));
       assert.equal(await e.text(), html.slice(16384, 32768));
+      assert.equal(env.DB.checks, 5);
+      assert.equal(misses, 5, "共享失败的跟随者补查一次缓存");
       assert.equal(reads.length, 3);
       for (let i = 0; i < 2; i++) {
         const r = await seek(range);
@@ -372,7 +379,7 @@ test("续窗副本拒绝短读与超长，首个流未消费也能释放名额�
     };
     const cache = {
       async match() {
-        if (++misses === 2) setImmediate(gate.resolve);
+        misses++;
       },
     };
     const seek = () => load(worker, pub, env, ctx, "bytes=-16384");
@@ -381,10 +388,13 @@ test("续窗副本拒绝短读与超长，首个流未消费也能释放名额�
         misses = 0;
         started = Promise.withResolvers();
         gate = Promise.withResolvers();
+        env.DB = afterPublicationChecks(f.db, 2, gate.resolve);
         const first = seek();
         await started.promise;
         const follower = await seek();
         const leader = await first;
+        assert.equal(env.DB.checks, 2);
+        assert.equal(misses, length === 16384 ? 1 : 2);
         assert.equal(leader.status, 206);
         if (length === 16384) {
           assert.equal(follower.status, 206);
@@ -420,12 +430,13 @@ test("并发冷续窗只开一次精确 Range，首个读者可提前返回或�
     const cache = {
       ...edge.cache,
       async match(req) {
-        if (++misses === 8) setImmediate(gate.resolve);
+        misses++;
         return edge.cache.match(req);
       },
     };
     const env = {
       ...f.env,
+      DB: afterPublicationChecks(f.db, 8, gate.resolve),
       OBJECTS: {
         async get(key, options) {
           const range = options?.range;
@@ -473,6 +484,8 @@ test("并发冷续窗只开一次精确 Range，首个读者可提前返回或�
       );
       assert.deepEqual(reads, [{ offset: 131072, length: 262144 }, null]);
       assert.equal(edge.stats().puts, 1);
+      assert.equal(env.DB.checks, 8);
+      assert.equal(misses, 1);
       const hit = await seek(b);
       assert.equal(hit.headers.get("X-GameWars-Blob-Cache"), "HIT");
       assert.equal(await hit.text(), html.slice(131072, 393216));

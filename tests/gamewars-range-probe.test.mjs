@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fixture } from "./fixture.mjs";
 import {
+  afterPublicationChecks,
   makeExecCtx,
   makeMemoryEdgeCache,
   seedPublishedWithHtml,
@@ -22,6 +23,7 @@ test("大块相同首尾探测并发合并，区间和发布状态互不串用",
     const reads = [];
     const env = {
       ...f.env,
+      DB: afterPublicationChecks(f.db, 8, gate.resolve),
       OBJECTS: {
         async get(key, options) {
           reads.push(options?.range);
@@ -32,13 +34,6 @@ test("大块相同首尾探测并发合并，区间和发布状态互不串用",
     };
     const { ctx, drain } = makeExecCtx();
     const edge = makeMemoryEdgeCache();
-    let misses = 0;
-    const cache = {
-      ...edge.cache,
-      async match() {
-        if (++misses === 8) gate.resolve();
-      },
-    };
     const read = (pub, range) =>
       worker.fetch(
         new Request(`https://gamewars.test/v1/games/play/${pub.pubId}/index.html`, {
@@ -47,7 +42,7 @@ test("大块相同首尾探测并发合并，区间和发布状态互不串用",
         env,
         ctx,
       );
-    await withMockCaches(cache, async () => {
+    await withMockCaches(edge.cache, async () => {
       const results = await Promise.all(
         Array.from({ length: 8 }, (_, i) => read(pubs[i % 2], i < 4 ? "bytes=0-1" : "bytes=-2")),
       );
@@ -60,6 +55,7 @@ test("大块相同首尾探测并发合并，区间和发布状态互不串用",
         assert.equal(await res.text(), i < 4 ? "AB" : "YZ");
       }
       assert.equal(await drain(), 0);
+      assert.equal(env.DB.checks, 8);
       t.diagnostic(
         `8 probes: R2 GET=${reads.length}, bytes=${reads.reduce((sum, r) => sum + r.length, 0)}`,
       );
@@ -98,8 +94,9 @@ test("并发嵌套短探测只复用同桶内完全覆盖且不超过两倍的�
       await gate.promise;
       return f.bucket.get(key, options);
     };
-    const env = { ...f.env, OBJECTS: { get } };
-    const other = { ...f.env, OBJECTS: { get } };
+    const DB = afterPublicationChecks(f.db, 11, gate.resolve);
+    const env = { ...f.env, DB, OBJECTS: { get } };
+    const other = { ...env, OBJECTS: { get } };
     const { ctx, drain } = makeExecCtx();
     const read = async (start, length, source = env) => {
       const end = start + length - 1;
@@ -119,7 +116,7 @@ test("并发嵌套短探测只复用同桶内完全覆盖且不超过两倍的�
     await withMockCaches(
       {
         async match() {
-          if (++misses === 11) setImmediate(gate.resolve);
+          misses++;
         },
       },
       async () => {
@@ -137,8 +134,10 @@ test("并发嵌套短探测只复用同桶内完全覆盖且不超过两倍的�
           (r) => r.offset <= offset + 3702 && (r.offset - offset) % 617 === 0,
         );
         t.diagnostic(
-          `8 nested probes: R2 GET=${nested.length}, bytes=${nested.reduce((sum, r) => sum + r.length, 0)}`,
+          `8 nested probes: R2 GET=${nested.length}, bytes=${nested.reduce((sum, r) => sum + r.length, 0)}; 11 requests: match=${misses}`,
         );
+        assert.equal(DB.checks, 11);
+        assert.equal(misses, 4, "仅发起者及未覆盖、过小或跨桶的探测查缓存");
         assert.deepEqual(nested, [{ offset, length: 8192 }]);
         assert.deepEqual(
           reads.slice(1).sort((a, b) => a.offset - b.offset),
@@ -249,12 +248,16 @@ test("忽略 Range 的超限或截断整块只回源所需字节，不复用错�
 });
 
 test("冷前缀与回填共读一次 R2，首段和 206 结束都不等尾部", { timeout: 15000 }, async (t) => {
+  await checkColdPrefix(t, 512 * 1024);
+  await checkColdPrefix(t, 8 * 1024 * 1024);
+});
+
+async function checkColdPrefix(t, size) {
   const f = await fixture();
   const rest = Promise.withResolvers();
   const tail = Promise.withResolvers();
   try {
     const worker = await hostWorker();
-    const size = 512 * 1024;
     const length = size / 2;
     const html = `AB${"x".repeat(size - 4)}YZ`;
     const pub = await seedPublishedWithHtml(f, { slug: "cold-prefix", html });
@@ -314,7 +317,7 @@ test("冷前缀与回填共读一次 R2，首段和 206 结束都不等尾部", 
         assert.equal(hit.headers.get("X-GameWars-Blob-Cache"), "HIT");
         assert.equal(await hit.text(), "YZ");
         t.diagnostic(
-          `cold prefix: R2 GET=${reads.length}, requested bytes=${reads.reduce((a, b) => a + b, 0)}`,
+          `cold prefix ${length}/${size}: R2 GET=${reads.length}, requested bytes=${reads.reduce((a, b) => a + b, 0)}`,
         );
         assert.deepEqual(reads, [size]);
       }),
@@ -324,9 +327,14 @@ test("冷前缀与回填共读一次 R2，首段和 206 结束都不等尾部", 
     tail.resolve();
     await f.dispose();
   }
-});
+}
 
 test("冷首窗失败与划走均释放回填预算，缓存失败不影响播放", { timeout: 15000 }, async () => {
+  await checkPrefixRetry(16384);
+  await checkPrefixRetry(262145);
+});
+
+async function checkPrefixRetry(length) {
   const f = await fixture();
   try {
     const worker = await hostWorker();
@@ -362,7 +370,7 @@ test("冷首窗失败与划走均释放回填预算，缓存失败不影响播�
     const load = (signal) =>
       worker.fetch(
         new Request(`https://gamewars.test/v1/games/play/${pub.pubId}/index.html`, {
-          headers: { Range: "bytes=0-16383" },
+          headers: { Range: `bytes=0-${length - 1}` },
           signal,
         }),
         env,
@@ -380,7 +388,7 @@ test("冷首窗失败与划走均释放回填预算，缓存失败不影响播�
         for (const state of ["MISS", "MISS", "HIT"]) {
           const res = await load();
           assert.equal(res.headers.get("X-GameWars-Blob-Cache"), state);
-          assert.equal(await res.text(), html.slice(0, 16384));
+          assert.equal(await res.text(), html.slice(0, length));
           assert.equal(await drain(), 0);
         }
         assert.equal(puts, 2);
@@ -390,22 +398,24 @@ test("冷首窗失败与划走均释放回填预算，缓存失败不影响播�
   } finally {
     await f.dispose();
   }
-});
+}
 
 test("workerd 冷首窗保留定长 206 和精确边界", async () => {
   const f = await fixture();
   try {
-    const html = `AB${"x".repeat(131071)}YZ`;
-    const pub = await seedPublishedWithHtml(f, { slug: "stream-range", html });
-    const res = await f.request("GET", `/v1/games/play/${pub.pubId}/index.html`, undefined, {
-      token: null,
-      headers: { Range: "bytes=0-65536" },
-    });
-    assert.equal(res.status, 206);
-    assert.equal(res.headers.get("X-GameWars-Blob-Cache"), "MISS");
-    assert.equal(res.headers.get("Content-Length"), "65537");
-    assert.equal(res.headers.get("Content-Range"), `bytes 0-65536/${html.length}`);
-    assert.equal(res.body, html.slice(0, 65537));
+    for (const end of [65536, 262144]) {
+      const html = `AB${"x".repeat(2 * end - 1)}YZ`;
+      const pub = await seedPublishedWithHtml(f, { slug: `stream-range-${end}`, html });
+      const res = await f.request("GET", `/v1/games/play/${pub.pubId}/index.html`, undefined, {
+        token: null,
+        headers: { Range: `bytes=0-${end}` },
+      });
+      assert.equal(res.status, 206);
+      assert.equal(res.headers.get("X-GameWars-Blob-Cache"), "MISS");
+      assert.equal(res.headers.get("Content-Length"), String(end + 1));
+      assert.equal(res.headers.get("Content-Range"), `bytes 0-${end}/${html.length}`);
+      assert.equal(res.body, html.slice(0, end + 1));
+    }
   } finally {
     await f.dispose();
   }

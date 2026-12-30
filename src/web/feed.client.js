@@ -1,4 +1,4 @@
-import { api, createPrewarmScheduler, fetchFeedCard } from "./api.client.js";
+import { api, createFeedPreview, fetchFeedCard } from "./api.client.js";
 import {
   bindFeedAuthHeader,
   bindFeedGestures,
@@ -49,9 +49,6 @@ function bootFeed() {
   let pageController = null;
   let workController = null;
   let appending = false;
-  const prewarm = createPrewarmScheduler(
-    () => playing || document.hidden || typeof globalThis.HTMLVideoElement === "undefined",
-  );
   const getClipDeck = createClipDeckCache();
   const currentItem = () => items[gameIndex] || null;
   const currentClip = () => {
@@ -99,6 +96,7 @@ function bootFeed() {
     preload: "auto",
   });
   const iframeHost = Object.assign(node("div", "", "gf-iframe-host"), { hidden: true });
+  const preview = createFeedPreview(video, () => playing || document.hidden);
   const overlay = node("div", "", "gf-feed-overlay");
   const topBar = node("div", "", "gf-top-bar");
   const clipPills = node("div", "", "gf-clip-pills");
@@ -158,7 +156,7 @@ function bootFeed() {
       destroyActiveGame();
       gameIndex = idx;
       clipIndex = items[idx]?.overviewClip ? 1 : 0;
-      paintCurrentCard();
+      paintCurrentCard(true);
     },
   });
 
@@ -190,7 +188,7 @@ function bootFeed() {
     onReady() {
       const item = currentItem();
       if (viewport.dataset) viewport.dataset.ready = "true";
-      releaseVideo();
+      preview.stop(true);
       activeIframe?.focus?.();
       if (item) setStatus(`《${item.title}》首帧已就绪（0 黑屏切换）。`, "success");
     },
@@ -198,13 +196,6 @@ function bootFeed() {
       railView.saveHint.textContent = `云存档槽「${slot}」已同步（rev ${rev}）。`;
     },
   });
-
-  function releaseVideo() {
-    if (!video.getAttribute("src")) return;
-    video.pause();
-    video.removeAttribute("src");
-    video.load();
-  }
 
   // 作者作品详情可能比下一次切卡或开玩更晚返回，不能打断新的游戏会话。
   function cancelWork() {
@@ -228,7 +219,7 @@ function bootFeed() {
     activeIframe = null;
   }
 
-  function paintCurrentCard() {
+  function paintCurrentCard(switching = false) {
     const item = currentItem();
     if (!item) {
       renderedItem = null;
@@ -236,8 +227,7 @@ function bootFeed() {
       railView.reset();
       socialCard.invalidate();
       destroyActiveGame();
-      prewarm.stop();
-      releaseVideo();
+      preview.stop(true);
       deck.hidden = true;
       emptyBox.hidden = false;
       return;
@@ -264,7 +254,7 @@ function bootFeed() {
           if (playing || idx === clipIndex) return;
           cancelWork();
           clipIndex = idx;
-          paintCurrentCard();
+          paintCurrentCard(true);
         });
         clipPills.append(pill);
       }
@@ -293,17 +283,14 @@ function bootFeed() {
 
     railView.paint(item, clip);
     if (!playing && !document.hidden) {
-      void socialCard.syncPublication(item.publicationId);
-      if (video.getAttribute?.("src") !== clip.clipUrl) video.setAttribute("src", clip.clipUrl);
-      video.play?.().catch(() => {});
-      prewarm.schedule(item, clip, items[gameIndex + 1] || null);
+      void socialCard.syncPublication(item.publicationId, false, switching);
+      preview.show(item, clip, items[gameIndex + 1] || null, switching);
     }
   }
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      prewarm.stop();
-      releaseVideo();
+      preview.stop(true);
     } else if (!playing && currentItem()) paintCurrentCard();
   });
 
@@ -311,9 +298,7 @@ function bootFeed() {
     const item = currentItem();
     const clip = currentClip();
     if (!item || !clip) return;
-    prewarm.stop();
-    // 首帧就绪前保留短片最后一帧作为底图，但不再继续播放。
-    video.pause();
+    preview.stop();
     destroyActiveGame();
     playing = true;
     activeMode = mode;
@@ -366,7 +351,7 @@ function bootFeed() {
     if (target >= 0 && target < getClipDeck(item).length) {
       cancelWork();
       clipIndex = target;
-      paintCurrentCard();
+      paintCurrentCard(true);
     }
   }
   prevClipBtn.addEventListener("click", () => stepClip(-1));
@@ -414,7 +399,7 @@ function bootFeed() {
       destroyActiveGame();
       gameIndex = target;
       clipIndex = items[gameIndex]?.overviewClip ? 1 : 0;
-      paintCurrentCard();
+      paintCurrentCard(true);
     }
   }
 
@@ -461,7 +446,7 @@ function bootFeed() {
     pageController = new AbortController();
     const { signal } = pageController;
     appending = false;
-    prewarm.stop();
+    preview.stop();
     destroyActiveGame();
     try {
       const share = readShareParams();

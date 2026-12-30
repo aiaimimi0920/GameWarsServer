@@ -1,5 +1,3 @@
-import { creatorIdForPublication } from "../games/social";
-
 /** 公开只读接口的 ETag（304）、边缘 SWR 后台刷新及发布/下架本机房即时失效。 */
 export interface TrafficCacheEnv {
   PUBLIC_EDGE_CACHE_SECONDS?: string;
@@ -112,6 +110,7 @@ interface PublicJson extends PublicJsonBody {
 }
 
 interface Flight {
+  source: "miss" | "refresh";
   result: Promise<PublicJson>;
   writing?: Promise<void>;
 }
@@ -158,6 +157,7 @@ export function defaultEdgeCache(): Cache | null {
 function fill(
   cache: Cache,
   key: Request,
+  source: Flight["source"],
   seconds: number,
   load: () => Promise<unknown>,
   cacheControl: string,
@@ -165,7 +165,10 @@ function fill(
 ) {
   const existing = flights.get(key.url);
   if (existing) return existing.result;
-  const flight: Flight = { result: load().then((value) => encodePublicJson(value, cacheControl)) };
+  const flight: Flight = {
+    source,
+    result: load().then((value) => encodePublicJson(value, cacheControl)),
+  };
   flights.set(key.url, flight);
   const done = flight.result
     .then(async (data) => {
@@ -206,18 +209,21 @@ export async function withPublicEdgeCache(
     return serveJson(request, await encodePublicJson(value, cacheControl), project);
   }
   const key = new Request(cacheUrl);
+  // 只有已确认 MISS 的回源可直接加入；后台刷新时仍让每位读者立即读取边缘旧页。
+  const pending = flights.get(key.url);
+  if (pending?.source === "miss") return serveJson(request, await pending.result, project, true);
   const hit = await cache.match(key);
   if (!hit) {
     const data =
       flights.size >= MAX_FLIGHTS && !flights.has(key.url)
         ? await encodePublicJson(await load(), cacheControl)
-        : await fill(cache, key, freshSeconds, load, cacheControl, ctx);
+        : await fill(cache, key, "miss", freshSeconds, load, cacheControl, ctx);
     return serveJson(request, data, project, true);
   }
   const freshUntil = Number(hit.headers.get(INTERNAL_FRESH_UNTIL) ?? "0");
   const isStale = freshUntil > 0 && Date.now() >= freshUntil;
   if (isStale && flights.size < MAX_FLIGHTS && !flights.has(key.url)) {
-    void fill(cache, key, freshSeconds, load, cacheControl, ctx).catch(() => {});
+    void fill(cache, key, "refresh", freshSeconds, load, cacheControl, ctx).catch(() => {});
   }
   const headers = new Headers(hit.headers);
   const downstreamCc = headers.get(INTERNAL_DOWNSTREAM_CC);
@@ -234,79 +240,45 @@ export async function withPublicEdgeCache(
   return project ? project(headers, hit.body) : new Response(hit.body, { headers });
 }
 
-export async function maybePurgePublicEdgeCache(
-  request: Request,
-  response: Response,
+type PublicChange =
+  | { kind: "publication"; pubId: string; creatorId: string | null }
+  | { kind: "social"; pubId: string; creatorId: string | null }
+  | { kind: "profile"; creatorId: string };
+
+// 只由成功的写入路径传入已核验的业务结果，不再从 HTTP 正文反推失效范围。
+export async function purgePublicPages(
+  origin: string,
+  change: PublicChange,
   ctx?: ExecutionContext,
-  db?: D1Database,
 ): Promise<void> {
-  if (response.status >= 300 || !["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {
-    return;
-  }
   const cache = defaultEdgeCache();
   if (!cache) return;
 
-  const url = new URL(request.url);
-  const { origin, pathname } = url;
   const targets: string[] = [];
-  const addCreatorTargets = (creatorId: unknown) => {
-    if (typeof creatorId === "string" && /^[0-9a-f]{32}$/.test(creatorId)) {
-      targets.push(`/v1/games/creators/${creatorId}`, `/v1/games/creators/${creatorId}?limit=20`);
-    }
-  };
-
-  const publishMatch = /^\/v1\/game-versions\/[0-9a-f-]{36}\/publish$/.test(pathname);
-  const gamePubMatch = /^\/v1\/game-publications\/([0-9a-f-]{36})\/unlist$/.exec(pathname);
-  if (publishMatch || gamePubMatch) {
+  if (change.kind === "publication") {
+    const detail = `/v1/games/feed/${change.pubId}`;
     targets.push(
-      "/v1/games/feed",
+      detail,
+      `${detail}?view=cards`,
+      `${detail}/social`,
       "/v1/games/feed?limit=1",
       "/v1/games/feed?limit=10",
       ...NATIVE_FEED_QUERIES.map((query) => `/v1/games/feed${query}`),
       ...tupleFeedPaths.values(),
       "/v1/games/feed?limit=10&orientation=landscape",
       "/v1/games/feed?limit=10&orientation=portrait",
+      "/v1/games/feed?limit=10&orientation=adaptive",
       "/v1/games/feed?limit=10&view=cards",
       "/v1/games/feed?limit=10&view=cards&orientation=landscape",
       "/v1/games/feed?limit=10&view=cards&orientation=portrait",
+      "/v1/games/feed?limit=10&view=cards&orientation=adaptive",
     );
-    let pubId: string | null = null;
-    if (gamePubMatch) {
-      pubId = gamePubMatch[1] ?? null;
-    } else if (publishMatch) {
-      const published = (await response
-        .clone()
-        .json()
-        .catch(() => null)) as { id?: unknown } | null;
-      if (typeof published?.id === "string" && /^[0-9a-f-]{36}$/.test(published.id)) {
-        pubId = published.id;
-      }
-    }
-    if (pubId) {
-      const detail = `/v1/games/feed/${pubId}`;
-      targets.push(detail, `${detail}?view=cards`, `${detail}/social`);
-      if (db) addCreatorTargets(await creatorIdForPublication(db, pubId).catch(() => null));
-    }
+  } else if (change.kind === "social") {
+    targets.push(`/v1/games/feed/${change.pubId}/social`);
   }
-  const socialMutMatch = /^\/v1\/me\/games\/([0-9a-f-]{36})\/social\/(like|bookmark|follow)$/.exec(
-    pathname,
-  );
-  if (socialMutMatch) {
-    targets.push(`/v1/games/feed/${socialMutMatch[1]}/social`);
-    if (socialMutMatch[2] === "follow") {
-      const updated = (await response
-        .clone()
-        .json()
-        .catch(() => null)) as { creator?: { id?: unknown } } | null;
-      addCreatorTargets(updated?.creator?.id);
-    }
-  }
-  if (pathname === "/v1/me/game-creator" && request.method === "PUT") {
-    const updated = (await response
-      .clone()
-      .json()
-      .catch(() => null)) as { creator?: { id?: unknown } } | null;
-    addCreatorTargets(updated?.creator?.id);
+  const { creatorId } = change;
+  if (typeof creatorId === "string" && /^[0-9a-f]{32}$/.test(creatorId)) {
+    targets.push(`/v1/games/creators/${creatorId}`, `/v1/games/creators/${creatorId}?limit=20`);
   }
 
   if (!targets.length) return;
@@ -319,6 +291,6 @@ export async function maybePurgePublicEdgeCache(
       await cache.delete(key).catch(() => {});
     }),
   );
-  if (ctx && !publishMatch && !gamePubMatch) ctx.waitUntil(deletions);
+  if (ctx && change.kind !== "publication") ctx.waitUntil(deletions);
   else await deletions;
 }

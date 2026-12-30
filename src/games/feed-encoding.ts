@@ -4,7 +4,8 @@ import type { listGameFeed } from "./records";
 
 export type Page = Awaited<ReturnType<typeof listGameFeed>>;
 type Card = Page["items"][number];
-export type CardBytes = ReadonlyMap<Card, Uint8Array>;
+type Segment = Card | NonNullable<Card["files"]>;
+export type CardBytes = ReadonlyMap<Segment, Uint8Array>;
 
 const encoder = new TextEncoder();
 const prefix = encoder.encode('{"items":[');
@@ -19,30 +20,57 @@ export function wirePage(page: Page, tuples: boolean) {
   return tuples ? page : { ...page, items: page.items.map(objectCard) };
 }
 
-// 仅按公开卡对象的引用命中。变更卡和增量投影都是新对象，必须重新编码；不扫描用户文本。
+function encodeCard(item: Card, tuples: boolean, previous?: CardBytes) {
+  const whole = previous?.get(item);
+  const manifest = item.files && previous?.get(item.files);
+  if (whole) {
+    // 两段都指向同一份公开正文；换页后按卡内偏移重建清单视图。
+    const offset = manifest ? manifest.byteOffset - whole.byteOffset : 0;
+    return { chunks: [whole], offset, length: manifest?.byteLength ?? 0 };
+  }
+  if (!largeCard(item)) {
+    const bytes = encoder.encode(JSON.stringify(tuples ? item : objectCard(item)));
+    return { chunks: [bytes], offset: 0, length: 0 };
+  }
+  // 保持 mapFeedRow 的字段顺序。只按 D1 复核后保留的同一数组复用，不扫描用户文本。
+  const { files, publishedAt, ...head } = item;
+  const start = encoder.encode(`${JSON.stringify(head).slice(0, -1)},"files":`);
+  const payload =
+    manifest ?? encoder.encode(JSON.stringify(tuples ? files : objectCard(item).files));
+  const end = encoder.encode(`,${JSON.stringify({ publishedAt }).slice(1)}`);
+  return { chunks: [start, payload, end], offset: start.byteLength, length: payload.byteLength };
+}
+
 export function encodePageBytes(
   page: Page,
   tuples: boolean,
   previous?: CardBytes,
-  index?: Map<Card, Uint8Array>,
+  index?: Map<Segment, Uint8Array>,
 ) {
   const { items, ...metadata } = page;
   const suffix = encoder.encode(`],${JSON.stringify(metadata).slice(1)}`);
-  const parts = items.map(
-    (item) =>
-      previous?.get(item) ?? encoder.encode(JSON.stringify(tuples ? item : objectCard(item))),
-  );
-  const size = parts.reduce((n, part) => n + part.byteLength, Math.max(0, items.length - 1));
+  const parts = items.map((item) => encodeCard(item, tuples, previous));
+  let size = Math.max(0, items.length - 1);
+  for (const { chunks } of parts) for (const chunk of chunks) size += chunk.byteLength;
   const bytes = new Uint8Array(prefix.byteLength + size + suffix.byteLength);
   bytes.set(prefix);
   let pos = prefix.byteLength;
   for (const [i, part] of parts.entries()) {
     if (i) bytes[pos++] = 0x2c; // ,
-    bytes.set(part, pos);
+    const start = pos;
+    for (const chunk of part.chunks) {
+      bytes.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
     const item = items[i];
     // 索引只指向新正文中的片段，既不复制第二份清单，也不保留上一代的底层缓冲区。
-    if (index && item) index.set(item, bytes.subarray(pos, pos + part.byteLength));
-    pos += part.byteLength;
+    if (index && item) {
+      index.set(item, bytes.subarray(start, pos));
+      if (part.length && item.files) {
+        const offset = start + part.offset;
+        index.set(item.files, bytes.subarray(offset, offset + part.length));
+      }
+    }
   }
   bytes.set(suffix, pos);
   return bytes;
@@ -53,7 +81,7 @@ export async function encodeNativePage(page: Page, tuples: boolean, previous?: C
   if (page.items.filter(largeCard).length < 2) {
     return { body: await PublicJsonBody.encode(wirePage(page, tuples)), cards: undefined };
   }
-  const cards = new Map<Card, Uint8Array>();
+  const cards = new Map<Segment, Uint8Array>();
   const body = await PublicJsonBody.fromEncodedJson(encodePageBytes(page, tuples, previous, cards));
   return { body, cards };
 }

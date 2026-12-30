@@ -14,23 +14,43 @@ const progressByBucket = new WeakMap<R2Bucket, Map<string, Progress>>();
 const MAX_PROGRESS = 64;
 const MAX_GAP_MS = 2000;
 
-// null 不回填，0 回填整块，正偏移只回填尚未读取的连续尾段。
-export function warmRangeOffset(bucket: R2Bucket, key: string, size: number, range: WindowRange) {
+function meetsWarmThreshold(size: number, length: number) {
+  return length >= SMALL_BLOB_BYTES || length * 16 >= size;
+}
+
+export function warmLateSeek(size: number, range: WindowRange) {
+  return size > 1024 * 1024 && range.offset >= size / 2 && meetsWarmThreshold(size, range.length);
+}
+
+function warmSuffix(size: number, range: WindowRange) {
+  return range.offset + range.length === size && warmLateSeek(size, range);
+}
+
+export function exactRange(object: R2ObjectBody, size: number, range: WindowRange) {
+  const span = object.range;
+  return (
+    object.size === size &&
+    span &&
+    "offset" in span &&
+    span.offset === range.offset &&
+    span.length === range.length
+  );
+}
+
+// null 不回填，0 回填整块，正偏移另取连续尾段，suffix 直接复用本次尾窗。
+export function warmRangePlan(bucket: R2Bucket, key: string, size: number, range: WindowRange) {
   if (size <= SMALL_BLOB_BYTES) return 0;
   if (range.length < MIN_WARM_RANGE_BYTES) return null;
   let recent = progressByBucket.get(bucket);
   const previous = recent?.get(key);
   if (previous) recent?.delete(key);
-  if (
-    range.offset === 0 ||
-    size <= 1024 * 1024 ||
-    range.length >= SMALL_BLOB_BYTES ||
-    range.length * 16 >= size
-  )
-    return 0;
+  const end = range.offset + range.length;
+  if (warmSuffix(size, range)) return "suffix";
+  if (range.offset === 0 || size <= 1024 * 1024) return 0;
+  // 后半段大幅跳读只回填从本窗开始的尾段，保留重播命中；前半段仍回填整块。
+  if (meetsWarmThreshold(size, range.length)) return range.offset >= size / 2 ? range.offset : 0;
 
   // 稀疏小窗按需读取。仅在连续覆盖 1/4 且仍有至少半块未播放时，才值得额外回填。
-  const end = range.offset + range.length;
   if (end > size / 2) return null;
   const now = Date.now();
   const start =
@@ -77,39 +97,68 @@ function joinWindow(pending: Opening, range: WindowRange) {
 const openingPrefixes = new Map<string, Opening>();
 
 export function joinPrefix(bucket: R2Bucket, key: string, size: number, range: WindowRange) {
+  if (range.length > SMALL_BLOB_BYTES) return;
   const pending = openingPrefixes.get(key);
   if (pending?.bucket === bucket && pending.size === size && covers(pending, range)) {
     return joinWindow(pending, range);
   }
 }
 
+export type PrefixTail = {
+  append: (front: ReadableStream<Uint8Array>) => ReadableStream<Uint8Array>;
+  cancel: () => Promise<void>;
+};
+
 export function openPrefix(
   ctx: ExecutionContext,
   bucket: R2Bucket,
   key: string,
   size: number,
-  length: number,
+  { offset, length }: WindowRange,
   signal: AbortSignal,
+  prepared?: Promise<PrefixTail | undefined>,
 ) {
   let followers: Promise<ArrayBuffer> | undefined;
-  // 首窗回填本来就读整块。中等块借用整读预算登记这条流，只有整读跟随者到达才分流。
-  const id = size <= SMALL_BLOB_BYTES ? `${key}:${size}:0:${size}` : undefined;
+  // 跳读从请求起点取到末尾，前台仅截取首窗。尾段不能登记为整块读取。
+  const tail = offset ? { offset, length: size - offset } : null;
+  if (tail) progressByBucket.get(bucket)?.delete(key);
+  // 首窗可以发起整读，但不能加入一个要等到尾段的整读。双槽流不参与局部跳读。
+  const windows = size > SMALL_BLOB_BYTES ? pendingWideWholes : pendingWindows;
+  const id = !tail && size <= 2 * SMALL_BLOB_BYTES ? `${key}:${size}:0:${size}` : undefined;
+  const opening =
+    id && !windows.has(id) ? startWindow(ctx, bucket, key, size, null, id, windows) : undefined;
+  let suffix: PrefixTail | undefined;
   const source =
-    id && pendingWindows.size < MAX_WINDOWS && !pendingWindows.has(id)
-      ? startWindow(ctx, bucket, key, size, null, id).then(({ body }) => body)
-      : exactBody(bucket, key, size, null);
-  const opened = source.then((body) => {
-    const [clientBody, cacheBody] = signal.aborted ? [body] : body.tee();
+    opening ??
+    (async () => {
+      // 在登记可共享的首窗后才等待尾段查找，跟随者不用另开回源。
+      if (prepared) suffix = await prepared;
+      try {
+        const body = await exactBody(bucket, key, size, suffix ? { offset, length } : tail);
+        return { body, shared: undefined };
+      } catch (error) {
+        await suffix?.cancel();
+        throw error;
+      }
+    })();
+  // 大首窗只能流式截断，不能登记跟随者，否则会将整个首窗读入 ArrayBuffer。
+  const shareable = length <= SMALL_BLOB_BYTES;
+  const opened = source.then(({ body, shared }) => {
+    // 整读跟随者已有定长副本时直接用于缓存，避免第三条流及未校验的回填。
+    const [clientBody, cacheBody] = signal.aborted || shared ? [body] : body.tee();
     const prefix = streamPrefix(clientBody, length, followers !== undefined);
     // 没有副本就立即关闭加入窗口。已有副本只共享到首窗收完，不等整块回填。
     if (prefix.bytes) prefix.bytes = prefix.bytes.finally(() => openingPrefixes.delete(key));
-    else openingPrefixes.delete(key);
-    return { ...prefix, cacheBody };
+    else if (shareable) openingPrefixes.delete(key);
+    if (suffix && !cacheBody) ctx.waitUntil(suffix.cancel());
+    const fill = suffix && cacheBody ? suffix.append(cacheBody) : (shared ?? cacheBody);
+    return { ...prefix, cacheBody: signal.aborted ? undefined : fill };
   });
+  if (!shareable) return opened;
   const flight = {
     bucket,
     key,
-    offset: 0,
+    offset,
     size,
     length,
     join() {
@@ -153,7 +202,10 @@ function streamPrefix(body: ReadableStream<Uint8Array>, length: number, shared: 
 async function exactBody(bucket: R2Bucket, key: string, size: number, range: WindowRange | null) {
   const object = await (range ? bucket.get(key, { range }) : bucket.get(key));
   if (!object) throw new HttpError(404, "NOT_FOUND");
-  if (object.size !== size) {
+  // 可拼入尾段缓存的窗口在分流前核实绝对位置，不能只检查副本长度。
+  const valid =
+    range && warmLateSeek(size, range) ? exactRange(object, size, range) : object.size === size;
+  if (!valid) {
     await object.body.cancel();
     throw new Error("BLOB_SIZE_MISMATCH");
   }
@@ -184,17 +236,42 @@ async function readExact(body: ReadableStream<Uint8Array>, length: number) {
   return data.buffer;
 }
 
-export function sharedProbe(
-  ctx: ExecutionContext,
+// 查缓存前只加入已打开的读，避免慢 MISS 返回时原流已交付。未命中后仍需再次检查。
+export function joinPendingRead(
   bucket: R2Bucket,
   key: string,
   size: number,
-  range: { offset: number; length: number },
+  range: WindowRange | null,
 ) {
-  if (range.length >= MIN_WARM_RANGE_BYTES) return;
+  if (!range) return pendingWholeBytes(bucket, key, size);
+  // 中等文件的短探测也走精确窗口；只有更大文件的短探测使用独立探测表。
+  if (size > SMALL_BLOB_BYTES && range.length < MIN_WARM_RANGE_BYTES)
+    return sharedProbe(bucket, key, size, range);
+  if (range.length > SMALL_BLOB_BYTES) return;
+  // 大首窗占用回填时，较短的零偏移请求也会开启精确窗口，不能因慢 MISS 错过它。
+  if (pendingWindows.size) {
+    const pending = coveringWindow(pendingWindows, bucket, key, size, range);
+    // 局部读不能在查缓存前加入整读，命中或首窗可能比整读更早交付。
+    if (pending && pending.length < size) return joinWindow(pending, range);
+  }
+  // 首窗副本只等前缀收完，不等整块回填。短探测仍先查缓存。
+  if (range.length >= MIN_WARM_RANGE_BYTES && openingPrefixes.size)
+    return joinPrefix(bucket, key, size, range);
+}
+
+// 仅在缓存未命中后传入 ctx，才可开新探测或加入大流。
+export function sharedProbe(
+  bucket: R2Bucket,
+  key: string,
+  size: number,
+  range: WindowRange,
+  ctx?: ExecutionContext,
+) {
+  if (range.length >= MIN_WARM_RANGE_BYTES || (!ctx && !pendingProbes.size)) return;
   const id = `${key}:${size}:${range.offset}:${range.length}`;
   const pending = pendingProbes.get(id) ?? coveringWindow(pendingProbes, bucket, key, size, range);
   if (pending) return pending.bucket === bucket ? joinWindow(pending, range) : undefined;
+  if (!ctx) return;
   // 跨过 16 KiB 分类边界也能复用在途窗口。小于半个最小窗口的探测不查大流表。
   if (range.length * 2 >= MIN_WARM_RANGE_BYTES) {
     const prefix = joinPrefix(bucket, key, size, range);
@@ -212,13 +289,68 @@ export function sharedProbe(
   return bytes;
 }
 
-// 大文件精确窗口、中等文件与无法回填的小文件共用预算，最多 16 个 256 KiB 副本。
+// 共用 16 个 256 KiB 名额。双槽整读单独索引，不参与子区间查找，避免跳读等整块。
 const pendingWindows = new Map<string, Opening>();
-const MAX_WINDOWS = 16;
+const pendingWideWholes = new Map<string, Opening>();
+const MAX_WINDOW_SLOTS = 16;
+
+// 已校验的整块或尾段只借用空闲读槽。按副本长度计费，另记原文件总长以区分尾段。
+type PendingPut = { bucket: R2Bucket; size: number; bytes: ArrayBuffer; slots: number };
+const putting = new Map<string, PendingPut>();
+let putSlots = 0;
+
+function releasePut(key: string) {
+  const entry = putting.get(key);
+  if (!entry) return;
+  putSlots -= entry.slots;
+  putting.delete(key);
+}
+
+function reserveWindow(slots: number) {
+  const free = MAX_WINDOW_SLOTS - pendingWindows.size - 2 * pendingWideWholes.size;
+  if (slots > free) return false;
+  if (putSlots + slots <= free) return true;
+  for (const key of putting.keys()) {
+    releasePut(key);
+    if (putSlots + slots <= free) break;
+  }
+  return true;
+}
+
+export function pendingBlobPut(
+  bucket: R2Bucket,
+  key: string,
+  size: number,
+  range: WindowRange | null,
+) {
+  if (!putSlots) return;
+  const entry = putting.get(key);
+  if (entry?.bucket !== bucket || entry.size !== size) return;
+  const start = size - entry.bytes.byteLength;
+  if (!range) return start === 0 ? entry.bytes : undefined;
+  if (range.offset < start || range.offset + range.length > size) return;
+  return new Uint8Array(entry.bytes, range.offset - start, range.length);
+}
+
+export function trackBlobPut(
+  bucket: R2Bucket,
+  key: string,
+  size: number,
+  bytes: ArrayBuffer,
+  put: Promise<void>,
+) {
+  const slots = Math.ceil(bytes.byteLength / SMALL_BLOB_BYTES);
+  // 同键回填独占到 put 结束，即使提前让位，也不会误删另一批次。
+  if (!slots || slots > 2 || !reserveWindow(slots)) return put;
+  putting.set(key, { bucket, size, bytes, slots });
+  putSlots += slots;
+  return put.finally(() => releasePut(key));
+}
 
 function wholeWindow(bucket: R2Bucket, key: string, size: number) {
-  if (!pendingWindows.size || size > SMALL_BLOB_BYTES) return;
-  const pending = pendingWindows.get(`${key}:${size}:0:${size}`);
+  const windows = size > SMALL_BLOB_BYTES ? pendingWideWholes : pendingWindows;
+  if (!windows.size || size > 2 * SMALL_BLOB_BYTES) return;
+  const pending = windows.get(`${key}:${size}:0:${size}`);
   if (pending?.bucket === bucket) return pending;
 }
 
@@ -229,7 +361,7 @@ export function pendingWholeBytes(bucket: R2Bucket, key: string, size: number) {
 
 // 中等文件的整块与局部请求可能交错到达。只加入已开始的整块，短探测仍独立读取。
 export function joinWhole(bucket: R2Bucket, key: string, size: number, range: WindowRange) {
-  if (range.length * 2 < size) return;
+  if (size > SMALL_BLOB_BYTES || range.length * 2 < size) return;
   const pending = wholeWindow(bucket, key, size);
   if (pending && covers(pending, range)) {
     // 同时被首窗和整读覆盖时，首窗收完就能交付，不必等尾段。
@@ -267,18 +399,19 @@ export function openWindow(
   partial: WindowRange | null,
 ) {
   // 首窗优先走整块回填；不能发起或加入回填时，偏移 0 的精确读取也能彼此合并。
-  if (size > SMALL_BLOB_BYTES && (!partial || partial.length < MIN_WARM_RANGE_BYTES)) return;
+  if (partial && size > SMALL_BLOB_BYTES && partial.length < MIN_WARM_RANGE_BYTES) return;
   const range = partial ?? { offset: 0, length: size };
-  if (range.length > SMALL_BLOB_BYTES) return;
+  const wide = range.length > SMALL_BLOB_BYTES;
+  if (wide && (partial || size > 2 * SMALL_BLOB_BYTES)) return;
+  const windows = wide ? pendingWideWholes : pendingWindows;
   const id = `${key}:${size}:${range.offset}:${range.length}`;
   const pending =
-    pendingWindows.get(id) ?? (partial && coveringWindow(pendingWindows, bucket, key, size, range));
+    windows.get(id) ?? (partial && coveringWindow(pendingWindows, bucket, key, size, range));
   if (pending) {
     if (pending.bucket !== bucket) return;
     return joinWindow(pending, range).then((body) => ({ body }));
   }
-  if (pendingWindows.size >= MAX_WINDOWS) return;
-  return startWindow(ctx, bucket, key, size, partial, id);
+  return startWindow(ctx, bucket, key, size, partial, id, windows);
 }
 
 function startWindow(
@@ -288,34 +421,37 @@ function startWindow(
   size: number,
   partial: WindowRange | null,
   id: string,
+  windows: Map<string, Opening>,
 ) {
+  const slots = windows === pendingWideWholes ? 2 : 1;
+  if (!reserveWindow(slots)) return;
   const range = partial ?? { offset: 0, length: size };
   let followers: Promise<ArrayBuffer> | undefined;
   const opened = exactBody(bucket, key, size, partial)
     .then((body) => {
       // 单读者不分流、不缓冲；只有响应头尚未到达时出现竞争，才在发起请求中读副本。
       if (!followers) {
-        pendingWindows.delete(id);
+        windows.delete(id);
         return { body };
       }
       const [first, copy] = body.tee();
-      const bytes = readExact(copy, range.length).finally(() => pendingWindows.delete(id));
+      const bytes = readExact(copy, range.length).finally(() => windows.delete(id));
       ctx.waitUntil(bytes.catch(() => {}));
-      return { body: first, bytes };
+      return { body: first, shared: bytes };
     })
     .catch((error) => {
-      pendingWindows.delete(id);
+      windows.delete(id);
       throw error;
     });
-  pendingWindows.set(id, {
+  windows.set(id, {
     bucket,
     key,
     size,
     ...range,
     join() {
       followers ??= opened.then((result) => {
-        if (!result.bytes) throw new Error("RANGE_NOT_SHARED");
-        return result.bytes;
+        if (!result.shared) throw new Error("RANGE_NOT_SHARED");
+        return result.shared;
       });
       return followers;
     },

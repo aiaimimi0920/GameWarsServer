@@ -184,6 +184,54 @@ export function fetchFeedCard(publicationId, signal, reload = false) {
   });
 }
 
+// 卡片和选片状态同步更新，只有切换时的视频请求等到绘制前提交。首屏和恢复不等帧。
+export function createFeedPreview(video, paused) {
+  const prewarm = createPrewarmScheduler(
+    () => paused() || typeof globalThis.HTMLVideoElement === "undefined",
+  );
+  let frame = null;
+  let target = null;
+
+  function play() {
+    frame = null;
+    const url = target;
+    target = null;
+    if (paused()) return;
+    if (video.getAttribute("src") !== url) video.setAttribute("src", url);
+    else if (video.paused === false) return;
+    video.play?.().catch(() => {});
+  }
+
+  function show(item, clip, next, switching) {
+    // 预热立即更新保留集合，避免旧卡的 220ms 计时器在下一帧前触发。
+    prewarm.schedule(item, clip, next);
+    target = clip.clipUrl;
+    if (switching) {
+      if (frame === null) frame = requestAnimationFrame(play);
+    } else {
+      if (frame !== null) cancelAnimationFrame(frame);
+      play();
+    }
+  }
+
+  function stop(release = false) {
+    prewarm.stop();
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame = null;
+    const src = video.getAttribute("src");
+    // 首帧到达前只允许保留同一短片的底图。
+    const stale = target !== null && target !== src;
+    target = null;
+    if (!src) return;
+    video.pause();
+    if (release || stale) {
+      video.removeAttribute("src");
+      video.load();
+    }
+  }
+  return { show, stop };
+}
+
 // 切短片时保留仍需的在途 URL。已取消的请求也要等到真正结束才归还并发名额。
 export function createPrewarmScheduler(paused) {
   const warmed = new Set();

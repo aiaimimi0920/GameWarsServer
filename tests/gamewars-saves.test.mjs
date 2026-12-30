@@ -4,6 +4,73 @@ import { fixture } from "./fixture.mjs";
 import { wrapDb } from "./perf-harness.mjs";
 import { hostWorker } from "./worker-fixture.mjs";
 
+test("删档只清理实际删掉的对象，成功不单独预读版本", async (t) => {
+  const f = await fixture();
+  try {
+    const game = await f.request("POST", "/v1/games", {
+      slug: "delete-cost",
+      title: "删档开销",
+      summary: "版本保护",
+      orientation: "landscape",
+      controls: ["touch"],
+    });
+    assert.equal(game.status, 201);
+    const path = `/v1/me/games/${game.body.id}/saves/progress`;
+    const save = (principal, expectedRevision, data) =>
+      f.request("PUT", path, { expectedRevision, data }, { principal });
+    assert.equal((await save("user:bob", 0, 42)).status, 200);
+    assert.equal((await save("user:alice", 0, 1)).status, 200);
+    assert.equal((await save("user:alice", 1, 2)).status, 200);
+    const token = await f.token();
+    const worker = await hostWorker();
+    const { db, stats } = wrapDb(f.db);
+    const keys = [];
+    const remove = async (query, status, body) => {
+      stats.prepareSql.length = 0;
+      const response = await worker.fetch(
+        new Request(`https://gamewars.test${path}${query}`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${token}` },
+        }),
+        {
+          ...f.env,
+          DB: db,
+          OBJECTS: {
+            delete(key) {
+              keys.push(key);
+              return f.bucket.delete(key);
+            },
+          },
+        },
+      );
+      assert.equal(response.status, status);
+      assert.deepEqual(await response.json(), body);
+      return stats.prepareSql.filter((sql) => sql.includes("game_saves")).length;
+    };
+    const conflict = (currentRevision) => ({ error: "SAVE_REVISION_CONFLICT", currentRevision });
+    const deleted = (deletedRevision) => ({ slot: "progress", deleted: true, deletedRevision });
+    const stale = await remove("?expectedRevision=1", 409, conflict(2));
+    assert.equal(keys.length, 0);
+    const cas = await remove("?expectedRevision=2", 200, deleted(2));
+    await remove("?expectedRevision=2", 409, conflict(0));
+    assert.equal(keys.length, 1);
+    assert.equal((await save("user:alice", 0, 3)).status, 200);
+    const plain = await remove("", 200, deleted(1));
+    const missing = await remove("", 200, { slot: "progress", deleted: false });
+    assert.equal(new Set(keys).size, 2);
+    assert.equal(keys.length, 2);
+    assert.equal((await f.bucket.list({ prefix: "game-saves/" })).objects.length, 1);
+    assert.equal(
+      (await f.request("GET", path, undefined, { principal: "user:bob" })).body.data,
+      42,
+    );
+    t.diagnostic(`delete statements: cas=${cas} plain=${plain} missing=${missing} stale=${stale}`);
+    assert.deepEqual([cas, plain, missing], [1, 1, 1]);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("已同步存档按账号、槽位、版本和摘要协商，命中不读取 R2", async () => {
   const f = await fixture();
   try {

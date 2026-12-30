@@ -134,6 +134,12 @@ export async function getGameSave(
   });
 }
 
+function saveAck(body: Record<string, unknown>) {
+  const response = json(body);
+  response.headers.set("X-GameWars-Save-Reuse", "1");
+  return response;
+}
+
 export async function putGameSave(
   request: Request,
   db: D1Database,
@@ -153,7 +159,15 @@ export async function putGameSave(
   }
 
   const body = await readJson(request, MAX_SAVE_JSON_BYTES, "SAVE_PAYLOAD_TOO_LARGE");
-  exactFields(body, ["expectedRevision", "clientPlatform", "data"]);
+  const reuse = body.reuseSha256;
+  if (reuse !== undefined && (typeof reuse !== "string" || !/^[0-9a-f]{64}$/.test(reuse))) {
+    throw new HttpError(400, "INVALID_SAVE_HINT");
+  }
+  exactFields(body, [
+    "expectedRevision",
+    "clientPlatform",
+    reuse === undefined ? "data" : "reuseSha256",
+  ]);
   if (
     typeof body.expectedRevision !== "number" ||
     !Number.isSafeInteger(body.expectedRevision) ||
@@ -163,7 +177,8 @@ export async function putGameSave(
   }
   const platform = typeof body.clientPlatform === "string" ? body.clientPlatform : "web";
   if (!ALLOWED_PLATFORMS.has(platform)) throw new HttpError(400, "INVALID_CLIENT_PLATFORM");
-  if (body.data === undefined) throw new HttpError(400, "INVALID_SAVE_DATA");
+  if (reuse !== undefined && !body.expectedRevision) throw new HttpError(400, "INVALID_SAVE_HINT");
+  if (reuse === undefined && body.data === undefined) throw new HttpError(400, "INVALID_SAVE_DATA");
 
   interface PrevSaveRow {
     revision: number;
@@ -197,16 +212,33 @@ export async function putGameSave(
     return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: prev?.revision ?? 0 }, 409);
   }
 
-  const serialized = SAVE_ENCODER.encode(JSON.stringify(body.data));
-  if (serialized.byteLength < 1 || serialized.byteLength > MAX_SAVE_JSON_BYTES) {
+  // 摘要只能引用同一身份、游戏、槽位当前的内容，不能指定对象键或绕开完整 PUT 的大小上限。
+  const payload =
+    reuse === undefined
+      ? { serialized: SAVE_ENCODER.encode(JSON.stringify(body.data)) }
+      : { reuse };
+  const { serialized } = payload;
+  const size = serialized?.byteLength ?? prev?.size ?? 0;
+  if (reuse !== undefined && prev && !conflict) {
+    if (reuse !== prev.sha256) throw new HttpError(409, "SAVE_DATA_REQUIRED");
+    // 平台白名单和版本号均只含 ASCII，扣除 null 占位符即为完整正文的包装字节数。
+    const envelope = JSON.stringify({
+      expectedRevision: body.expectedRevision,
+      clientPlatform: platform,
+      data: null,
+    });
+    if (size + envelope.length - 4 > MAX_SAVE_JSON_BYTES)
+      throw new HttpError(413, "SAVE_PAYLOAD_TOO_LARGE");
+  }
+  if (size < 1 || size > MAX_SAVE_JSON_BYTES) {
     throw new HttpError(413, "SAVE_PAYLOAD_TOO_LARGE");
   }
   if (conflict && prev) {
     if (
-      serialized.byteLength === prev.size &&
-      (await sha256HexFromBytes(serialized)) === prev.sha256
+      size === prev.size &&
+      (serialized ? await sha256HexFromBytes(serialized) : reuse) === prev.sha256
     ) {
-      return json({
+      return saveAck({
         slot,
         revision: prev.revision,
         size: prev.size,
@@ -217,18 +249,31 @@ export async function putGameSave(
     }
     return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: prev?.revision ?? 0 }, 409);
   }
-  const [sha256, principalHash] = await Promise.all([
-    sha256HexFromBytes(serialized),
-    savePrincipalHash(principal),
-  ]);
+  const [sha256, principalHash] =
+    payload.serialized !== undefined
+      ? await Promise.all([sha256HexFromBytes(payload.serialized), savePrincipalHash(principal)])
+      : [payload.reuse, undefined];
   const nextRevision = body.expectedRevision + 1;
-  const objectKey = `game-saves/${principalHash}/${gameId}/${slot}/r${nextRevision}-${crypto.randomUUID()}`;
+  // 只复用当前槽已提交且 R2 能独立确认的对象。缺失、旧对象无校验和或内容损坏都需重写。
+  let reusableKey: string | undefined;
+  if (prev && prev.size === size && prev.sha256 === sha256) {
+    const head = await bucket.head(prev.object_key);
+    const digest = head?.checksums.sha256;
+    if (head?.size === prev.size && digest && bytesToHex(new Uint8Array(digest)) === sha256) {
+      reusableKey = prev.object_key;
+    }
+  }
+  let objectKey = reusableKey;
   const now = Date.now();
 
-  await bucket.put(objectKey, serialized, {
-    sha256,
-    httpMetadata: { contentType: "application/json" },
-  });
+  if (!objectKey) {
+    if (!serialized) throw new HttpError(409, "SAVE_DATA_REQUIRED");
+    objectKey = `game-saves/${principalHash}/${gameId}/${slot}/r${nextRevision}-${crypto.randomUUID()}`;
+    await bucket.put(objectKey, serialized, {
+      sha256,
+      httpMetadata: { contentType: "application/json" },
+    });
+  }
 
   const outcome =
     body.expectedRevision === 0
@@ -244,7 +289,7 @@ export async function putGameSave(
             principal,
             gameId,
             slot,
-            serialized.byteLength,
+            size,
             sha256,
             objectKey,
             platform,
@@ -258,11 +303,11 @@ export async function putGameSave(
           .prepare(
             `UPDATE game_saves
              SET revision = ?, size = ?, sha256 = ?, object_key = ?, client_platform = ?, updated_at = ?
-             WHERE principal = ? AND game_id = ? AND slot = ? AND revision = ?`,
+             WHERE principal = ? AND game_id = ? AND slot = ? AND revision = ? AND object_key = ?`,
           )
           .bind(
             nextRevision,
-            serialized.byteLength,
+            size,
             sha256,
             objectKey,
             platform,
@@ -271,11 +316,13 @@ export async function putGameSave(
             gameId,
             slot,
             body.expectedRevision,
+            prev?.object_key ?? null,
           )
           .run();
 
   if (!outcome.meta.changes) {
-    const cleanup = bucket.delete(objectKey).catch(() => {});
+    // CAS 失配只回收本次新建的对象，不能删除其他请求仍在使用的旧键。
+    const cleanup = reusableKey ? undefined : bucket.delete(objectKey).catch(() => {});
     const [latest] = await Promise.all([
       db
         .prepare("SELECT revision FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?")
@@ -294,10 +341,10 @@ export async function putGameSave(
     else await oldDelete;
   }
 
-  return json({
+  return saveAck({
     slot,
     revision: nextRevision,
-    size: serialized.byteLength,
+    size,
     sha256,
     clientPlatform: platform,
     updatedAt: now,
@@ -324,44 +371,31 @@ export async function deleteGameSave(
     expectedRev = parsed;
   }
 
-  let prev: { revision: number; object_key: string } | null;
+  // 只清理由这条原子删除实际移除的对象；同一槽位删后重建可能复用 revision。
+  let removed: { revision: number; object_key: string } | null;
   try {
-    prev = await db
+    removed = await db
       .prepare(
-        "SELECT revision, object_key FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?",
+        `DELETE FROM game_saves WHERE principal = ?1 AND game_id = ?2 AND slot = ?3
+         AND (?4 IS NULL OR revision = ?4) RETURNING revision, object_key`,
       )
-      .bind(principal, gameId, slot)
+      .bind(principal, gameId, slot, expectedRev)
       .first<{ revision: number; object_key: string }>();
   } catch (error) {
     if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
     throw error;
   }
 
-  if (!prev) {
-    if (expectedRev !== null) {
-      return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: 0 }, 409);
-    }
-    return json({ slot, deleted: false });
-  }
-  if (expectedRev !== null && prev.revision !== expectedRev) {
-    return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: prev.revision }, 409);
-  }
-
-  const del = await db
-    .prepare(
-      "DELETE FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ? AND revision = ?",
-    )
-    .bind(principal, gameId, slot, prev.revision)
-    .run();
-  if (!del.meta.changes) {
+  if (!removed) {
+    if (expectedRev === null) return json({ slot, deleted: false });
     const latest = await db
       .prepare("SELECT revision FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?")
       .bind(principal, gameId, slot)
       .first<{ revision: number }>();
     return json({ error: "SAVE_REVISION_CONFLICT", currentRevision: latest?.revision ?? 0 }, 409);
   }
-  const delObject = bucket.delete(prev.object_key).catch(() => {});
+  const delObject = bucket.delete(removed.object_key).catch(() => {});
   if (ctx) ctx.waitUntil(delObject);
   else await delObject;
-  return json({ slot, deleted: true, deletedRevision: prev.revision });
+  return json({ slot, deleted: true, deletedRevision: removed.revision });
 }

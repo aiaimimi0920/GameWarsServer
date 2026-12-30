@@ -7,29 +7,13 @@ export const isCreatorId = (id: string) => /^[0-9a-f]{32}$/.test(id);
 export const isSocialKind = (kind: string): kind is GameSocialKind =>
   kind === "like" || kind === "bookmark" || kind === "follow";
 
-// 两列均是 STRICT TEXT。按版本主键定位后再校验归属，避免用非唯一的 (game_id, id) 做范围探测。
-const published = `p.state = 'published' AND g.state = 'active' AND v.state = 'approved'
+// STRICT TEXT 上的一元 + 保留原值。按版本主键定位后再校验状态和归属，避免非唯一索引范围探测。
+const published = `p.state = 'published' AND g.state = 'active' AND +v.state = 'approved'
   AND +v.game_id = g.id AND v.game_revision = g.revision AND p.version_revision = v.revision`;
 const works = `FROM game_publications p
   JOIN games g ON g.id = p.game_id
   JOIN game_versions v ON v.id = p.version_id
   JOIN game_creators c ON c.owner = g.owner`;
-
-export async function creatorIdForPublication(
-  db: D1Database,
-  publicationId: string,
-): Promise<string | null> {
-  const row = await db
-    .prepare(
-      `SELECT c.id FROM game_publications p
-       JOIN games g ON g.id = p.game_id
-       JOIN game_creators c ON c.owner = g.owner
-       WHERE p.id = ?`,
-    )
-    .bind(publicationId)
-    .first<{ id: string }>();
-  return row?.id ?? null;
-}
 
 interface Creator {
   id: string;
@@ -121,6 +105,50 @@ export async function setGameSocial(
   return socialState(row, true);
 }
 
+// 遇到其他作者即可停止探测；小页首页仅探首条，小页续页沿用直接核验。
+// LEFT JOIN 保留失效项以推进游标，只有通过版本校验的非空标题才计入结果。
+// 仅缺一款且紧邻发布可用时直接顺扫；否则小作者按 owner 反查，避免扫到全站末尾。
+const creatorHead = `SELECT id, game_id, version_id, version_revision, state FROM game_publications
+  WHERE state = 'published' AND id > ?2 ORDER BY id`;
+const creatorRows = `json_group_array(json_array(publicationId, gameId, title, summary))`;
+const creatorPage = `WITH sample AS MATERIALIZED (
+  SELECT owner, CASE WHEN ?3 <= 3 AND ?2 <> '' THEN ?3 WHEN NOT EXISTS (
+    SELECT 1 FROM (${creatorHead} LIMIT CASE WHEN ?3 <= 3 THEN 1 ELSE 3 END) p
+    CROSS JOIN games g ON g.id = p.game_id WHERE g.owner <> c.owner) THEN ?3 ELSE 0 END AS budget
+  FROM game_creators c WHERE id = ?1 AND EXISTS (SELECT 1 FROM games WHERE owner = c.owner AND state = 'active')
+), prefix AS MATERIALIZED (
+  SELECT coalesce(max(publicationId), ?2) AS cursor, count(*) AS checked,
+    ?3 - count(title) AS needed, ${creatorRows} FILTER (WHERE title IS NOT NULL) AS items
+  FROM (
+    SELECT p.id AS publicationId, g.id AS gameId, v.title, v.summary
+    FROM (${creatorHead} LIMIT coalesce((SELECT budget FROM sample), 0)) p
+    LEFT JOIN games g ON g.id = p.game_id AND +g.owner = (SELECT owner FROM sample)
+    LEFT JOIN game_versions v ON v.id = p.version_id AND ${published}
+    ORDER BY p.id
+  )
+), plan AS MATERIALIZED (
+  SELECT owner, cursor, CASE
+    WHEN ?2 <> '' AND NOT EXISTS (SELECT 1 FROM game_publications WHERE state = 'published' AND id > cursor LIMIT 1 OFFSET 2) THEN 1
+    WHEN needed = 1 AND EXISTS (
+      SELECT 1 FROM (SELECT * FROM game_publications WHERE state = 'published' AND id > cursor ORDER BY id LIMIT 1) p
+      CROSS JOIN games g ON g.id = p.game_id
+      CROSS JOIN game_versions v ON v.id = p.version_id
+      WHERE g.owner = s.owner AND ${published}) THEN 1
+    ELSE EXISTS (SELECT 1 FROM games WHERE owner = s.owner AND state = 'active' LIMIT 1 OFFSET 32) END AS scan
+  FROM sample s CROSS JOIN prefix
+)
+SELECT items, CASE WHEN needed > 0 AND checked = (SELECT budget FROM sample) THEN (SELECT ${creatorRows} FROM (
+SELECT p.id AS publicationId, g.id AS gameId, v.title, v.summary
+  FROM games g CROSS JOIN game_publications p ON p.game_id = g.id
+  CROSS JOIN game_versions v ON v.id = p.version_id
+  WHERE g.owner = (SELECT owner FROM plan WHERE NOT scan) AND p.id > (SELECT cursor FROM plan) AND ${published}
+UNION ALL
+SELECT p.id, g.id, v.title, v.summary
+  FROM game_publications p CROSS JOIN games g ON g.id = p.game_id
+  CROSS JOIN game_versions v ON v.id = p.version_id
+  WHERE p.id > (SELECT cursor FROM plan WHERE scan) AND g.owner = (SELECT owner FROM plan) AND ${published}
+ORDER BY 1 LIMIT (SELECT needed FROM prefix))) END AS rest FROM prefix`;
+
 export async function creatorWorks(
   db: D1Database,
   creatorId: string,
@@ -135,25 +163,17 @@ export async function creatorWorks(
          FROM game_creators WHERE id = ?`,
       )
       .bind(creatorId),
-    db
-      .prepare(
-        `SELECT p.id AS publicationId, g.id AS gameId, v.title, v.summary
-         ${works} WHERE ${published} AND c.id = ? AND p.id > ?
-         ORDER BY p.id LIMIT ?`,
-      )
-      .bind(creatorId, after, limit + 1),
+    db.prepare(creatorPage).bind(creatorId, after, limit + 1),
   ]);
   const creator = (creatorBatch as D1Result<Creator & { followerCount: number }>).results[0];
   if (!creator) throw new HttpError(404, "NOT_FOUND");
-  const results = (
-    worksBatch as D1Result<{
-      publicationId: string;
-      gameId: string;
-      title: string;
-      summary: string;
-    }>
-  ).results;
-  const items = results.slice(0, limit);
+  const page = (worksBatch as D1Result<{ items: string; rest: string | null }>).results[0];
+  if (!page) throw new Error("Missing creator page");
+  const results: [string, string, string, string][] = JSON.parse(page.items);
+  if (page.rest) results.push(...JSON.parse(page.rest));
+  const items = results
+    .slice(0, limit)
+    .map(([publicationId, gameId, title, summary]) => ({ publicationId, gameId, title, summary }));
   return {
     creator,
     items,
@@ -251,9 +271,16 @@ function libraryPage(kind: GameSocialKind, after: string, limit: number, cards: 
   const strategy = small
     ? `SELECT ${choose("n")} FROM budget`
     : `SELECT ${choose("count(*)")} FROM ${bounded}`;
+  // 小页先检查紧邻的补位项；它可用且原窗口只有一个缺口，才免去个人库展开。
+  // 已证实有下一页，走 more 重新过滤并只取本页，不能直接复用有缺口的前缀。
+  const nearby = small
+    ? `WHEN EXISTS (SELECT 1 FROM (${head} LIMIT 1 OFFSET ${pageSize}) p WHERE EXISTS (${eligible}))
+        AND NOT EXISTS (SELECT 1 FROM (${head} LIMIT ${pageSize}) p
+          WHERE NOT EXISTS (${eligible}) LIMIT 1 OFFSET 1) THEN 'more'`
+    : "";
   const plan = `${proof} plan AS MATERIALIZED (
     SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM (${head} LIMIT ${pageSize}) p WHERE NOT EXISTS (${eligible})) THEN 'prefix'
-      ELSE (${strategy}) END AS route
+      ${nearby} ELSE (${strategy}) END AS route
   )`;
   // 空作者计入上面的关系预算，但不占作品名额。仅关注需要物化一对多展开。
   const expansion = follow

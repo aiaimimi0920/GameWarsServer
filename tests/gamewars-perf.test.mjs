@@ -74,6 +74,10 @@ test("公开边缘缓存单飞合并冷 MISS、安全吸收 404 waitUntil 并阻
       assert.equal((await cards.json()).items[0].publicationId, seeded.pubId);
       assert.equal(await drain(), 0);
       assert.equal(edge.entries.has(cardsUrl), true);
+      const adaptive = "https://gamewars.test/v1/games/feed?orientation=adaptive&view=cards";
+      assert.equal((await worker.fetch(new Request(adaptive), env, ctx)).status, 200);
+      assert.equal(await drain(), 0);
+      assert.equal(edge.entries.has(`${cardsUrl}&orientation=adaptive`), true);
 
       // 慢冷查在途期间执行下架，陈旧航班不得把已下架作品回填进边缘缓存
       await edge.cache.delete(new Request(feedUrl));
@@ -114,7 +118,64 @@ test("公开边缘缓存单飞合并冷 MISS、安全吸收 404 waitUntil 并阻
       assert.equal(await drain(), 0);
       assert.equal(edge.entries.has(feedUrl), false);
       assert.equal(edge.entries.has(cardsUrl), false);
+      assert.equal(edge.entries.has(`${cardsUrl}&orientation=adaptive`), false);
+      const alias = await worker.fetch(
+        new Request("https://gamewars.test/v1/games/feed?view=cards"),
+        env,
+        ctx,
+      );
+      assert.deepEqual((await alias.json()).items, []);
+      assert.equal(await drain(), 0);
     });
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("HEAD 忽略 Range 但保留条件校验，标签命中时不查边缘块或 R2", async () => {
+  const f = await fixture();
+  try {
+    const worker = await hostWorker();
+    const { ctx, drain } = makeExecCtx();
+    const pub = await seedPublishedWithHtml(f, { slug: "head-etag", html: "game script" });
+    const url = `https://gamewars.test/v1/games/play/${pub.pubId}/index.html`;
+    const etag = `"${pub.sha.slice(0, 32)}"`;
+    let heads = 0;
+    let matches = 0;
+    const env = {
+      ...f.env,
+      OBJECTS: {
+        head(key) {
+          heads++;
+          return f.bucket.head(key);
+        },
+        get: () => assert.fail("HEAD 不应读取 R2 正文"),
+      },
+    };
+    const cache = {
+      async match() {
+        matches++;
+      },
+    };
+    await withMockCaches(cache, async () => {
+      const check = (tag) => {
+        const headers = { Range: "bytes=1-2", "If-None-Match": tag };
+        return worker.fetch(new Request(url, { method: "HEAD", headers }), env, ctx);
+      };
+      const hit = await check(`W/${etag}`);
+      assert.deepEqual({ matches, heads }, { matches: 0, heads: 0 });
+      assert.equal(hit.status, 304);
+      assert.equal(hit.headers.get("ETag"), etag);
+      assert.equal(hit.headers.has("Content-Length"), false);
+      assert.equal(hit.body, null);
+      const miss = await check('"stale"');
+      assert.equal(miss.status, 200);
+      assert.equal(miss.headers.get("Content-Length"), String(pub.bytes.length));
+      assert.equal(miss.headers.has("Content-Range"), false);
+      assert.equal(miss.body, null);
+      assert.deepEqual({ matches, heads }, { matches: 1, heads: 1 });
+    });
+    assert.equal(await drain(), 0);
   } finally {
     await f.dispose();
   }

@@ -255,7 +255,7 @@ export async function authenticatedGameRoutes(
     if (!uuid.test(verId)) throw new HttpError(404, "NOT_FOUND");
     const body = await readJson(request);
     exactFields(body, ["revision"]);
-    return publishGameVersion(env.DB, principal, key, verId, revision(body.revision));
+    return publishGameVersion(env.DB, principal, key, verId, revision(body.revision), url.origin);
   }
 
   const unlistMatch = /^\/v1\/game-publications\/([0-9a-f-]{36})\/unlist$/.exec(pathname);
@@ -264,7 +264,14 @@ export async function authenticatedGameRoutes(
     if (!uuid.test(pubId)) throw new HttpError(404, "NOT_FOUND");
     const body = await readJson(request);
     exactFields(body, ["revision"]);
-    return unlistGamePublication(env.DB, principal, key, pubId, revision(body.revision));
+    return unlistGamePublication(
+      env.DB,
+      principal,
+      key,
+      pubId,
+      revision(body.revision),
+      url.origin,
+    );
   }
 
   if (

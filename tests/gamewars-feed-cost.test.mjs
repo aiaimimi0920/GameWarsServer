@@ -27,20 +27,87 @@ async function seed(db) {
   );
 }
 
+async function seedLarge(db) {
+  await seed(db);
+  await db.batch([
+    db
+      .prepare(`WITH RECURSIVE seq(n) AS (SELECT 8 UNION ALL SELECT n+1 FROM seq WHERE n<511)
+        INSERT INTO game_version_files SELECT id,n||'.bin',lower(hex(randomblob(32))),1,
+          'application/octet-stream' FROM games CROSS JOIN seq WHERE id<=?`)
+      .bind(id(20)),
+    db.prepare("UPDATE game_versions SET file_count=512,total_bytes=512 WHERE id<=?").bind(id(20)),
+  ]);
+}
+
+test("大清单只因文件快照变化重新编码，连续更新卡片文字不重写文件表", async (t) => {
+  const f = await fixture({ identity: false });
+  const stringify = JSON.stringify;
+  try {
+    await seedLarge(f.db);
+    const worker = await hostWorker();
+    const url = "https://gamewars.test/v1/games/feed?limit=20";
+    let rows = 0;
+    JSON.stringify = (value, ...rest) => {
+      if (Array.isArray(value) && value.length === 512) rows += value.length;
+      for (const item of Array.isArray(value?.items) ? value.items : [value]) {
+        rows += item?.files?.length ?? 0;
+      }
+      return stringify(value, ...rest);
+    };
+    const costs = [];
+    for (const format of ["objects", "tuples-v1"]) {
+      const headers = format === "objects" ? {} : { "X-GameWars-Manifest-Format": format };
+      const get = async () => {
+        rows = 0;
+        const res = await worker.fetch(new Request(url, { headers }), {
+          ...f.env,
+          PUBLIC_EDGE_CACHE_SECONDS: "0",
+        });
+        assert.equal(res.status, 200);
+        return { body: await res.text(), etag: res.headers.get("ETag"), rows };
+      };
+      const cold = await get();
+      assert.equal(cold.rows, 20 * 512);
+      const page = JSON.parse(cold.body);
+      assert.equal(page.items.length, 20);
+      const title = `${format} 🏆"}],"files":[\\`;
+      await f.db.prepare("UPDATE game_versions SET title=?").bind(title).run();
+      for (const item of page.items) item.title = title;
+      const renamed = await get();
+      assert.notEqual(renamed.etag, cold.etag);
+      assert.equal(renamed.body, stringify(page));
+      t.diagnostic(`${format} 20 x 512 renamed: ${renamed.rows} manifest rows encoded`);
+      costs.push(renamed.rows);
+      await f.db.batch([
+        f.db.prepare("UPDATE game_versions SET total_bytes=total_bytes+1 WHERE id=?").bind(id(1)),
+        f.db
+          .prepare("UPDATE game_version_files SET size=size+1 WHERE version_id=? AND path='0.bin'")
+          .bind(id(1)),
+      ]);
+      const changed = await get();
+      assert.equal(changed.rows, 512);
+      const first = page.items[0];
+      first.totalBytes++;
+      if (format === "objects") first.files[0].size++;
+      else first.files[0][2]++;
+      assert.equal(changed.body, stringify(page));
+      await f.db.prepare("UPDATE game_versions SET summary=? WHERE id=?").bind(format, id(2)).run();
+      page.items[1].summary = format;
+      const next = await get();
+      assert.equal(next.body, stringify(page));
+      costs.push(next.rows);
+    }
+    assert.deepEqual(costs, [0, 0, 0, 0]);
+  } finally {
+    JSON.stringify = stringify;
+    await f.dispose();
+  }
+});
+
 test("默认页、搜索和翻页只读复用原生首屏的大清单，不替换快照或复用可见性", async (t) => {
   const f = await fixture({ identity: false });
   try {
-    await seed(f.db);
-    await f.db.batch([
-      f.db
-        .prepare(`WITH RECURSIVE seq(n) AS (SELECT 8 UNION ALL SELECT n+1 FROM seq WHERE n<511)
-        INSERT INTO game_version_files SELECT id,n||'.bin',lower(hex(randomblob(32))),1,
-          'application/octet-stream' FROM games CROSS JOIN seq WHERE id<=?`)
-        .bind(id(20)),
-      f.db
-        .prepare("UPDATE game_versions SET file_count=512,total_bytes=512 WHERE id<=?")
-        .bind(id(20)),
-    ]);
+    await seedLarge(f.db);
     const worker = await hostWorker();
     const query = async (binding, suffix, headers = {}) => {
       const url = `https://gamewars.test/v1/games/feed${suffix}`;
@@ -106,7 +173,11 @@ test("默认页、搜索和翻页只读复用原生首屏的大清单，不替�
   }
 });
 
-test("原生首屏只折叠重复长字段，仍能识别同版本等长变更和分页换位", async (t) => {
+test("原生首屏只折叠重复长字段，仍能识别同版本等长变更和分页换位", (t) => checkTemplates(t, false));
+test("Web 首屏只折叠重复长字段，不影响筛选、分页和同版本等长变更", (t) => checkTemplates(t, true));
+
+async function checkTemplates(t, web) {
+  const count = web ? 10 : 20;
   const f = await fixture({ identity: false });
   try {
     await seed(f.db);
@@ -119,8 +190,10 @@ test("原生首屏只折叠重复长字段，仍能识别同版本等长变更�
     ]);
     const worker = await hostWorker();
     const reads = [];
+    let beforeReturn;
     const db = {
       prepare(sql) {
+        if (web) assert.doesNotMatch(sql, /game_version_files|MATERIALIZED/i);
         const statement = f.db.prepare(sql);
         return {
           bind(...args) {
@@ -128,6 +201,9 @@ test("原生首屏只折叠重复长字段，仍能识别同版本等长变更�
             return {
               async all() {
                 const page = await bound.all();
+                const interleave = beforeReturn;
+                beforeReturn = undefined;
+                if (interleave) await interleave();
                 reads.push({
                   rows: page.meta.rows_read,
                   binds: args.length,
@@ -141,8 +217,9 @@ test("原生首屏只折叠重复长字段，仍能识别同版本等长变更�
         };
       },
     };
-    const get = async (tag) => {
-      const url = "https://gamewars.test/v1/games/feed?limit=20&orientation=landscape";
+    const get = async (tag, extra = "") => {
+      const query = web ? "limit=10&view=cards" : "limit=20&orientation=landscape";
+      const url = `https://gamewars.test/v1/games/feed?${query}${extra}`;
       const headers = tag ? { "If-None-Match": tag } : {};
       const res = await worker.fetch(new Request(url, { headers }), {
         ...f.env,
@@ -158,11 +235,48 @@ test("原生首屏只折叠重复长字段，仍能识别同版本等长变更�
     const hot = await get(cold.tag);
     assert.equal(hot.res.status, 304);
     assert.equal(hot.tag, cold.tag);
-    assert.equal(hot.binds, 20 + 2 + 2 + 1, "清单、两个长列、分页和方向筛选");
     assert.equal(await (await get()).res.text(), original);
-    t.diagnostic(`D1 hot=${hot.bytes} B, bindings=${hot.bound} B, rows=${hot.rows}`);
-    assert.ok(hot.rows <= 168);
-    assert.ok(hot.bytes + hot.bound < 30000, "包含查询参数，长路径数组不应往返 20 份");
+    t.diagnostic(
+      `D1 cold=${cold.bytes + cold.bound} B, hot=${hot.bytes} B, bindings=${hot.bound} B, rows=${hot.rows}`,
+    );
+    if (web) {
+      t.diagnostic(`cards=${Buffer.byteLength(original)} B, ETag=${hot.tag}`);
+      assert.equal(hot.rows, cold.rows);
+      assert.equal(cold.binds, 1);
+      assert.ok(hot.rows <= 68);
+      for (const extra of ["&orientation=landscape", "&q=作品", `&after=${id(10)}`]) {
+        const other = await get(undefined, extra);
+        assert.equal(other.binds, extra.startsWith("&q=") ? 3 : 2, "筛选和后续页不绑定首屏模板");
+        const { items } = await other.res.json();
+        assert.equal(items[0].publicationId, id(extra.startsWith("&after") ? 11 : 1));
+      }
+    } else {
+      assert.ok(hot.rows <= 168);
+    }
+    assert.equal(hot.binds, web ? 3 : 20 + 2 + 2 + 1, "只增加两个重复长列的绑定");
+    assert.ok(hot.bytes + hot.bound < (web ? 15000 : 30000), "包含绑定的长路径数组往返预算");
+
+    if (web) {
+      // 第一条查询已执行，暂扣其结果，先完成模板换代。两条查询须各自使用自己的绑定值。
+      const replaceBoot = (value) =>
+        f.db.prepare("UPDATE game_versions SET boot_files_json=?").bind(value).run();
+      let newer;
+      beforeReturn = async () => {
+        await replaceBoot(JSON.stringify(reversed));
+        newer = await get(cold.tag);
+      };
+      const older = await get();
+      assert.equal(await older.res.text(), original);
+      assert.equal(newer.res.status, 200);
+      const expected = JSON.parse(original);
+      for (const item of expected.items) item.bootFiles = reversed;
+      assert.equal(await newer.res.text(), JSON.stringify(expected));
+      const stable = await get(newer.tag);
+      assert.equal(stable.res.status, 304);
+      assert.equal(stable.bytes, hot.bytes, "迟到的旧页不能驱逐新模板");
+      await replaceBoot(template);
+      assert.equal(await (await get()).res.text(), original);
+    }
 
     let tag = cold.tag;
     const expected = JSON.parse(original);
@@ -194,9 +308,9 @@ test("原生首屏只折叠重复长字段，仍能识别同版本等长变更�
       .bind(id(1))
       .run();
     const next = await (await get(tag)).res.json();
-    assert.deepEqual(next.items.slice(0, 19), expected.items.slice(1));
-    assert.deepEqual(next.items[19].bootFiles, paths);
-    assert.equal(next.nextAfter, id(21));
+    assert.deepEqual(next.items.slice(0, count - 1), expected.items.slice(1));
+    assert.deepEqual(next.items[count - 1].bootFiles, paths);
+    assert.equal(next.nextAfter, id(count + 1));
 
     // 跨页改变重复分布，分别验证只有 boot、只有切片及完全不重复时的绑定和返回。
     const uniqueBoot = Array.from({ length: 20 }, (_, i) =>
@@ -221,13 +335,14 @@ test("原生首屏只折叠重复长字段，仍能识别同版本等长变更�
     const bootOnly = await single([uniqueSlices]);
     const slicesOnly = await single([...uniqueBoot, resetSlices]);
     const neither = await single([uniqueSlices]);
+    if (web) assert.equal(neither.binds, 1);
     assert.ok(neither.bound < bootOnly.bound && bootOnly.bound < slicesOnly.bound);
     assert.ok(slicesOnly.bound < hot.bound);
     assert.ok(neither.bytes > bootOnly.bytes && bootOnly.bytes > slicesOnly.bytes);
   } finally {
     await f.dispose();
   }
-});
+}
 
 test("公开页按版本主键读单行，三切片不扫下个版本，探针和筛选仍生效", async (t) => {
   const f = await fixture({ identity: false });

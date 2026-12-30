@@ -1,5 +1,7 @@
 import { HttpError, json, uuid } from "../http";
 import {
+  type CardRow,
+  cardTemplates,
   decodeSlices,
   type FeedRow,
   mapFeedRow,
@@ -52,8 +54,11 @@ function feedColumns(boot: boolean) {
 }
 const FEED_COLUMNS = feedColumns(false);
 const FEED_METADATA = `${FEED_COLUMNS}, g.slug`;
+const CARD_SLICES = slicesSql("v.id");
 const PAGE_SLICES = slicesSql("page.version_id");
 const PAGE_COLUMNS = `page.*, ${PAGE_SLICES} AS slices_json`;
+// Web 默认首屏只保留两个有界原文，不复用原生快照、个人互动库或查询结果。
+const webTemplates = new WeakMap<D1Database, ReturnType<typeof cardTemplates>>();
 
 export function cardsRequested(url: URL) {
   const view = url.searchParams.get("view");
@@ -72,25 +77,35 @@ export async function readFeedPage(
   after = "",
 ) {
   const ordered = `${sourceSql} ORDER BY p.id ASC LIMIT ?`;
+  const web = cards === true && limit === 10 && !after && args.length === 0;
+  const templates = web ? webTemplates.get(db) : native?.templates;
+  const metadata = templates?.boot ? `${feedColumns(true)}, g.slug` : FEED_METADATA;
   // 卡片没有重型文件聚合，保留索引顺序的流式 limit + 1 查询，不物化临时页。
   if (cards) {
     // 互动库在完成可玩性校验时已取到 slug，分页后不必再按主键查一遍 games。
-    const metadata = cards === "library" ? `${FEED_COLUMNS}, p.slug, p.has_more` : FEED_METADATA;
+    const fields = cards === "library" ? `${FEED_COLUMNS}, p.slug, p.has_more` : metadata;
+    const slices = templates?.slices ? `NULLIF(${CARD_SLICES} COLLATE BINARY, ?)` : CARD_SLICES;
     const { results } = await db
-      .prepare(`SELECT ${metadata}, ${slicesSql("v.id")} AS slices_json ${ordered}`)
-      .bind(...args, limit + 1)
-      .all<FeedRow & { has_more?: number }>();
+      .prepare(`SELECT ${fields}, ${slices} AS slices_json ${ordered}`)
+      .bind(
+        ...(templates?.boot ? [templates.boot] : []),
+        ...(templates?.slices ? [templates.slices] : []),
+        ...args,
+        limit + 1,
+      )
+      .all<CardRow & { has_more?: number }>();
     const hasNext = results.length > limit || results[0]?.has_more === 1;
     const rows = hasNext ? results.slice(0, limit) : results;
+    // 仅用本次绑定恢复 NULL，忽略探针；并发旧查询不能覆盖已换代的模板。
+    const items = rows.map((row) => mapFeedRow(restoreCard(row, templates)));
+    if (web && webTemplates.get(db) === templates) webTemplates.set(db, cardTemplates(rows));
     return {
-      items: rows.map((row) => mapFeedRow(row)),
+      items,
       nextAfter: hasNext ? (rows.at(-1)?.publication_id ?? null) : null,
     };
   }
   // 原生清单每款最多 512 个文件。只计数有界候选，不为探针行展开文件或切片。
   const files = manifestQuery(db, { after, limit });
-  const templates = native?.templates;
-  const metadata = templates?.boot ? `${feedColumns(true)}, g.slug` : FEED_METADATA;
   const columns = templates?.slices
     ? `page.*, NULLIF(${PAGE_SLICES} COLLATE BINARY, ?) AS slices_json`
     : PAGE_COLUMNS;
@@ -123,10 +138,11 @@ export async function readFeedPage(
   };
 }
 
-export async function listGameFeed(db: D1Database, url: URL, native?: NativeCards) {
-  const allowed = new Set(["limit", "after", "orientation", "q", "view"]);
+const feedKeys = new Set(["limit", "after", "orientation", "q", "view"]);
+
+export function parseFeedQuery(url: URL) {
   for (const key of url.searchParams.keys()) {
-    if (!allowed.has(key) || url.searchParams.getAll(key).length !== 1) {
+    if (!feedKeys.has(key) || url.searchParams.getAll(key).length !== 1) {
       throw new HttpError(400, "INVALID_QUERY");
     }
   }
@@ -144,7 +160,14 @@ export async function listGameFeed(db: D1Database, url: URL, native?: NativeCard
   }
   const q = (url.searchParams.get("q") ?? "").trim();
   if (q.length > 100) throw new HttpError(400, "INVALID_QUERY");
+  return { limit, cards, orientation, q, after };
+}
 
+export async function listGameFeed(
+  db: D1Database,
+  { limit, cards, orientation, q, after }: ReturnType<typeof parseFeedQuery>,
+  native?: NativeCards,
+) {
   const conditions = [
     "p.state = 'published'",
     "g.state = 'active'",

@@ -14,8 +14,7 @@ import {
   type Page,
   wirePage,
 } from "./feed-encoding";
-import { isNativeFirstPage } from "./feed-manifests";
-import { listGameFeed } from "./records";
+import { listGameFeed, parseFeedQuery } from "./records";
 
 const KNOWN = "X-GameWars-Known-Manifests";
 const FORMAT = "X-GameWars-Manifest-Format";
@@ -117,6 +116,16 @@ function parseKnown(raw: string) {
   return known;
 }
 
+// 只对已校验的查询构造共享键。顺序与 Web 请求、发布失效键一致；搜索词单独编码。
+function feedCacheUrl(url: URL, query: ReturnType<typeof parseFeedQuery>) {
+  let key = `${url.origin}${url.pathname}?limit=${query.limit}`;
+  if (query.cards) key += "&view=cards";
+  if (query.orientation) key += `&orientation=${query.orientation}`;
+  if (query.q) key += `&${new URLSearchParams({ q: query.q })}`;
+  if (query.after) key += `&after=${query.after}`;
+  return key;
+}
+
 export async function publicFeed(
   request: Request,
   url: URL,
@@ -134,20 +143,22 @@ export async function publicFeed(
   ) {
     throw new HttpError(400, "INVALID_MANIFEST_HINT");
   }
-  // 格式只有两种；未知值使用原对象格式，不把任意请求头拼进缓存键。
+  // 必须按原请求判断协商资格，不能让参数重排后的地址获得元组格式。
   const tuplePath = tupleFeedPaths.get(url.search);
   const tuples = tuplePath !== undefined && request.headers.get(FORMAT) === TUPLES;
+  const query = parseFeedQuery(url);
+  const cacheUrl = tuples ? url.origin + tuplePath : ttl > 0 ? feedCacheUrl(url, query) : undefined;
   // 缓存和单飞只处理对应格式的完整页；304 不读正文，增量结果不参与共享缓存。
   let loaded: Page | undefined;
   const response = await withPublicEdgeCache(
     request,
     ttl,
     async () => {
-      const native = isNativeFirstPage(url);
+      const native = query.limit === 20 && !query.cards && !query.after && !query.q;
       const previous = native ? recent.get(db) : undefined;
       // 客户端提示不作命中依据；可见性、顺序、游标和所有卡片字段都以本次查询为准。
       const cards = native ? nativeCards(previous) : undefined;
-      const page = await listGameFeed(db, url, cards);
+      const page = await listGameFeed(db, query, cards);
       if (known) loaded = page;
       return cards ? encodeFeed(db, page, tuples, cards.inputs, previous) : page;
     },
@@ -182,9 +193,9 @@ export async function publicFeed(
           return privateDelta(page, tuples, known, headers, tag, body, matching?.cards, reuse);
         }
       : undefined,
-    tuples ? url.origin + tuplePath : undefined,
+    cacheUrl,
   );
-  if (!url.searchParams.has("view")) response.headers.append("Vary", KNOWN);
+  if (!query.cards) response.headers.append("Vary", KNOWN);
   if (tuplePath) response.headers.append("Vary", `${FORMAT}, ${CARD_DELTA}`);
   if (tuples) response.headers.set(FORMAT, TUPLES);
   return response;
