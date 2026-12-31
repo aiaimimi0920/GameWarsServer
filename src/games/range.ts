@@ -18,6 +18,14 @@ function meetsWarmThreshold(size: number, length: number) {
   return length >= SMALL_BLOB_BYTES || length * 16 >= size;
 }
 
+// 只折叠本就要整块回填的近起点续读。前台至多跳过 1 KiB，不让稀疏小探测扩大回源。
+export function wholePrefix(size: number, range: WindowRange) {
+  return (
+    range.offset === 0 ||
+    (range.offset <= 1024 && (size <= 1024 * 1024 || meetsWarmThreshold(size, range.length)))
+  );
+}
+
 export function warmLateSeek(size: number, range: WindowRange) {
   return size > 1024 * 1024 && range.offset >= size / 2 && meetsWarmThreshold(size, range.length);
 }
@@ -115,13 +123,14 @@ export function openPrefix(
   key: string,
   size: number,
   { offset, length }: WindowRange,
+  start: number,
   signal: AbortSignal,
   prepared?: Promise<PrefixTail | undefined>,
 ) {
   let followers: Promise<ArrayBuffer> | undefined;
   // 跳读从请求起点取到末尾，前台仅截取首窗。尾段不能登记为整块读取。
-  const tail = offset ? { offset, length: size - offset } : null;
-  if (tail) progressByBucket.get(bucket)?.delete(key);
+  const tail = start ? { offset: start, length: size - start } : null;
+  if (offset) progressByBucket.get(bucket)?.delete(key);
   // 首窗可以发起整读，但不能加入一个要等到尾段的整读。双槽流不参与局部跳读。
   const windows = size > SMALL_BLOB_BYTES ? pendingWideWholes : pendingWindows;
   const id = !tail && size <= 2 * SMALL_BLOB_BYTES ? `${key}:${size}:0:${size}` : undefined;
@@ -146,7 +155,7 @@ export function openPrefix(
   const opened = source.then(({ body, shared }) => {
     // 整读跟随者已有定长副本时直接用于缓存，避免第三条流及未校验的回填。
     const [clientBody, cacheBody] = signal.aborted || shared ? [body] : body.tee();
-    const prefix = streamPrefix(clientBody, length, followers !== undefined);
+    const prefix = streamPrefix(clientBody, offset - start, length, followers !== undefined);
     // 没有副本就立即关闭加入窗口。已有副本只共享到首窗收完，不等整块回填。
     if (prefix.bytes) prefix.bytes = prefix.bytes.finally(() => openingPrefixes.delete(key));
     else if (shareable) openingPrefixes.delete(key);
@@ -177,11 +186,22 @@ export function openPrefix(
 }
 
 // 对外仍是定长 206。只终止客户端分支，回填分支继续消费同一次 R2 GET 的尾部。
-function streamPrefix(body: ReadableStream<Uint8Array>, length: number, shared: boolean) {
+function streamPrefix(
+  body: ReadableStream<Uint8Array>,
+  skip: number,
+  length: number,
+  shared: boolean,
+) {
   const fixed = new FixedLengthStream(length);
   let remaining = length;
   const prefix = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, output) {
+      if (skip) {
+        const n = Math.min(skip, chunk.byteLength);
+        skip -= n;
+        if (n === chunk.byteLength) return;
+        chunk = chunk.subarray(n);
+      }
       const part = chunk.subarray(0, remaining);
       remaining -= part.byteLength;
       if (part.byteLength) output.enqueue(part);
@@ -245,8 +265,11 @@ export function joinPendingRead(
 ) {
   if (!range) return pendingWholeBytes(bucket, key, size);
   // 中等文件的短探测也走精确窗口；只有更大文件的短探测使用独立探测表。
-  if (size > SMALL_BLOB_BYTES && range.length < MIN_WARM_RANGE_BYTES)
-    return sharedProbe(bucket, key, size, range);
+  if (size > SMALL_BLOB_BYTES && range.length < MIN_WARM_RANGE_BYTES) {
+    const probe = sharedProbe(bucket, key, size, range);
+    // 8–16 KiB 探测没有同类读时，仍可能被两倍以内的首窗或续窗覆盖。
+    if (probe || range.length * 2 < MIN_WARM_RANGE_BYTES) return probe;
+  }
   if (range.length > SMALL_BLOB_BYTES) return;
   // 大首窗占用回填时，较短的零偏移请求也会开启精确窗口，不能因慢 MISS 错过它。
   if (pendingWindows.size) {
@@ -254,12 +277,11 @@ export function joinPendingRead(
     // 局部读不能在查缓存前加入整读，命中或首窗可能比整读更早交付。
     if (pending && pending.length < size) return joinWindow(pending, range);
   }
-  // 首窗副本只等前缀收完，不等整块回填。短探测仍先查缓存。
-  if (range.length >= MIN_WARM_RANGE_BYTES && openingPrefixes.size)
-    return joinPrefix(bucket, key, size, range);
+  // 中等块的首窗可以短至一个字节。大块的小探测已在上方返回，覆盖和两倍限制由 joinPrefix 核验。
+  if (openingPrefixes.size) return joinPrefix(bucket, key, size, range);
 }
 
-// 仅在缓存未命中后传入 ctx，才可开新探测或加入大流。
+// 仅在缓存未命中后传入 ctx，复查在途读后才可开新探测。
 export function sharedProbe(
   bucket: R2Bucket,
   key: string,
@@ -352,6 +374,11 @@ function wholeWindow(bucket: R2Bucket, key: string, size: number) {
   if (!windows.size || size > 2 * SMALL_BLOB_BYTES) return;
   const pending = windows.get(`${key}:${size}:0:${size}`);
   if (pending?.bucket === bucket) return pending;
+}
+
+// 仅查询，不调用 join，避免短探测让整读分流或等到尾段。
+export function hasPendingWhole(bucket: R2Bucket, key: string, size: number) {
+  return !!wholeWindow(bucket, key, size);
 }
 
 // 仅交接已校验长度的字节，不转交原流，也不为查询新开窗口。

@@ -111,6 +111,7 @@ for (const [kind, size, firstRange] of [
       const edge = makeMemoryEdgeCache();
       const reads = [];
       let matches = 0;
+      let heads = 0;
       const cache = {
         async match(req) {
           matches++;
@@ -126,6 +127,10 @@ for (const [kind, size, firstRange] of [
         ...f.env,
         DB: afterPublicationChecks(f.db, 2, releaseHeaders.resolve),
         OBJECTS: {
+          async head(key) {
+            heads++;
+            return f.bucket.head(key);
+          },
           async get(key, opts) {
             reads.push(opts?.range?.length ?? size);
             if (!opts?.range) {
@@ -173,9 +178,18 @@ for (const [kind, size, firstRange] of [
             `${kind} 8 GET: D1=${env.DB.checks}, edge=${matches}, R2=${reads.length}, bytes=${reads.reduce((a, b) => a + b, 0)}`,
           );
           assert.equal(env.DB.checks, 8);
+          const head = new Request(`https://gamewars.test/v1/games/play/${b.pubId}/index.html`, {
+            method: "HEAD",
+          });
+          const result = await worker.fetch(head, env, ctx);
+          assert.equal(result.status, 200);
+          assert.equal(result.body, null);
+          assert.equal(result.headers.get("Content-Length"), String(size));
+          assert.equal(env.DB.checks, 9);
+          assert.equal(heads, 0);
           assert.deepEqual({ matches, reads: reads.length }, before);
           assert.deepEqual(sources, Array(6).fill("MISS"));
-          assert.deepEqual(reads, kind === "probe" ? [2, size] : [size]);
+          assert.deepEqual(reads, [size]);
           const other = { ...env, OBJECTS: { get: async () => null } };
           assert.equal((await load(worker, b, other, ctx)).status, 404);
           await f.db
@@ -198,6 +212,125 @@ for (const [kind, size, firstRange] of [
     }
   });
 }
+
+test("两字节首窗只在中等块可回填时合流，边缘忽略 Range 时精确读取", {
+  timeout: 30000,
+}, async () => {
+  const f = await fixture({ identity: false });
+  try {
+    const worker = await hostWorker();
+    for (const size of [65537, 262144, 262145]) {
+      const html = `AB${"x".repeat(size - 4)}YZ`;
+      const pub = await seedPublishedWithHtml(f, { slug: `probe-${size}`, html });
+      const reads = [];
+      const { ctx, drain } = makeExecCtx();
+      const edge = makeMemoryEdgeCache({ supportRange: false });
+      const env = {
+        ...f.env,
+        OBJECTS: {
+          async get(key, options) {
+            reads.push(options?.range ?? null);
+            return f.bucket.get(key, options);
+          },
+        },
+      };
+      await withFixedLengthStreamShim(() =>
+        withMockCaches(edge.cache, async () => {
+          for (let i = 0; i < 2; i++) {
+            const probe = await load(worker, pub, env, ctx, "bytes=0-1");
+            assert.equal(probe.status, 206);
+            assert.equal(probe.headers.get("Content-Range"), `bytes 0-1/${size}`);
+            assert.equal(await probe.text(), "AB");
+            assert.equal(await drain(), 0);
+          }
+          const exact = { offset: 0, length: 2 };
+          assert.deepEqual(reads, [size <= 262144 ? null : exact, exact]);
+          assert.equal(edge.stats().puts, size <= 262144 ? 1 : 0);
+        }),
+      );
+      const url = `http://localhost/v1/games/play/${pub.pubId}/index.html`;
+      const probe = await f.mf.dispatchFetch(url, { headers: { Range: "bytes=0-1" } });
+      assert.equal(probe.status, 206);
+      assert.equal(probe.headers.get("Content-Length"), "2");
+      assert.equal(await probe.text(), "AB");
+      assert.ok((await (await f.mf.dispatchFetch(url)).text()) === html);
+    }
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("先发整读尚无响应头时，短首窗不等整读也不再开第二次整读", { timeout: 20000 }, async (t) => {
+  const f = await fixture({ identity: false });
+  try {
+    const worker = await hostWorker();
+    const medium = `AB${"w".repeat(131068)}YZ`;
+    const wide = medium.repeat(4);
+    const a = await seedPublishedWithHtml(f, { slug: "whole-first-probe", html: medium });
+    const b = await seedPublishedWithHtml(f, { slug: "wide-first-probe", html: wide });
+    for (const [pub, html, offset, length, slowProbe] of [
+      [a, medium, 0, 2, false],
+      [a, medium, 0, 16384, false],
+      [a, medium, 2, 16384, false],
+      [a, medium, 0, 2, true],
+      [b, wide, 0, 16384, true],
+    ]) {
+      const opening = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const committed = Promise.withResolvers();
+      const owner = makeExecCtx();
+      const { ctx, drain } = makeExecCtx();
+      const edge = makeMemoryEdgeCache();
+      const reads = [];
+      const env = {
+        ...f.env,
+        OBJECTS: {
+          async get(key, opts) {
+            reads.push(opts?.range ?? null);
+            if (reads.length === 1) {
+              opening.resolve();
+              await release.promise;
+            } else if (reads.length === 2 && slowProbe) {
+              // 探测已发出，但原整读和缓存写入都先完成；不能因名额已释放再做一次整读。
+              release.resolve();
+              await committed.promise;
+            }
+            return f.bucket.get(key, opts);
+          },
+        },
+      };
+      await withFixedLengthStreamShim(() =>
+        withMockCaches(edge.cache, async () => {
+          const whole = load(worker, pub, env, owner.ctx)
+            .then(async (res) => {
+              assert.equal(res.status, 200);
+              assert.ok((await res.text()) === html);
+              assert.equal(await owner.drain(), 0);
+            })
+            .finally(committed.resolve);
+          try {
+            await opening.promise;
+            const end = offset + length - 1;
+            const probe = await load(worker, pub, env, ctx, `bytes=${offset}-${end}`);
+            assert.equal(probe.status, 206);
+            assert.equal(await probe.text(), html.slice(offset, end + 1));
+          } finally {
+            release.resolve();
+          }
+          await whole;
+          assert.equal(await drain(), 0);
+          t.diagnostic(
+            `whole first, size=${html.length} ${offset}+${length} slow=${slowProbe}: ${JSON.stringify(reads)}`,
+          );
+          assert.deepEqual(reads, [null, { offset, length }]);
+          assert.equal(edge.stats().puts, 1);
+        }),
+      );
+    }
+  } finally {
+    await f.dispose();
+  }
+});
 
 test("查缓存期间整读已完成则复用副本，写入失败后释放并可重新回源", { timeout: 15000 }, async () => {
   const f = await fixture();

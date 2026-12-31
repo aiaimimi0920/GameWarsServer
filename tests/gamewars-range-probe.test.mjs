@@ -403,18 +403,23 @@ async function checkPrefixRetry(length) {
 test("workerd 冷首窗保留定长 206 和精确边界", async () => {
   const f = await fixture();
   try {
-    for (const end of [65536, 262144]) {
+    for (const [start, end] of [
+      [0, 65536],
+      [0, 262144],
+      [2, 65537],
+      [1024, 263168],
+    ]) {
       const html = `AB${"x".repeat(2 * end - 1)}YZ`;
       const pub = await seedPublishedWithHtml(f, { slug: `stream-range-${end}`, html });
       const res = await f.request("GET", `/v1/games/play/${pub.pubId}/index.html`, undefined, {
         token: null,
-        headers: { Range: `bytes=0-${end}` },
+        headers: { Range: `bytes=${start}-${end}` },
       });
       assert.equal(res.status, 206);
       assert.equal(res.headers.get("X-GameWars-Blob-Cache"), "MISS");
-      assert.equal(res.headers.get("Content-Length"), String(end + 1));
-      assert.equal(res.headers.get("Content-Range"), `bytes 0-${end}/${html.length}`);
-      assert.equal(res.body, html.slice(0, end + 1));
+      assert.equal(res.headers.get("Content-Length"), String(end - start + 1));
+      assert.equal(res.headers.get("Content-Range"), `bytes ${start}-${end}/${html.length}`);
+      assert.equal(res.body, html.slice(start, end + 1));
     }
   } finally {
     await f.dispose();

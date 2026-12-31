@@ -5,7 +5,7 @@ import {
   type TrafficCacheEnv,
   withPublicEdgeCache,
 } from "../traffic/cache";
-import { cardsRequested } from "./records";
+import { cardsRequested } from "./feed-query";
 import {
   creatorWorks,
   gameSocial,
@@ -56,12 +56,12 @@ function hasControlCharacters(text: string, multiline = false) {
 
 export async function publicGameSocialRoutes(
   request: Request,
+  url: URL,
   db: D1Database,
   env?: TrafficCacheEnv,
   ctx?: ExecutionContext,
 ) {
   if (!["GET", "HEAD"].includes(request.method)) return null;
-  const url = new URL(request.url);
   const social = /^\/v1\/games\/feed\/([^/]+)\/social$/.exec(url.pathname);
   if (social) {
     noQuery(url);
@@ -101,11 +101,11 @@ export async function publicGameSocialRoutes(
 
 export async function privateGameSocialRoutes(
   request: Request,
+  url: URL,
   db: D1Database,
   principal: string,
   ctx?: ExecutionContext,
 ) {
-  const url = new URL(request.url);
   const { pathname } = url;
   if (pathname === "/v1/me/game-creator") {
     noQuery(url);

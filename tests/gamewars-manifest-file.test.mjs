@@ -98,6 +98,8 @@ test("原生首屏后首次读取多条路径省去文件 JOIN，逐次核验发
         }),
         { ...env, DB: web.db },
       );
+    const cold = await Promise.all(files.map(({ path }) => webAsset(path)));
+    for (const res of cold) assert.equal(res.status, 304);
     for (const { path } of files) assert.equal((await webAsset(path)).status, 304);
     assert.equal(
       web.stats.prepareSql.filter((sql) => sql.includes("game_version_files")).length,
@@ -114,6 +116,12 @@ test("原生首屏后首次读取多条路径省去文件 JOIN，逐次核验发
       const res = await asset(path, { "If-None-Match": etag });
       assert.equal(res.status, 304);
       assert.equal(res.headers.get("ETag"), etag);
+      assert.equal(res.body, null);
+      assert.equal(res.headers.has("Content-Type"), false);
+      assert.equal(res.headers.has("Content-Length"), false);
+      assert.equal(res.headers.get("X-GameWars-Content-Sha256"), a.sha);
+      assert.equal(res.headers.get("Cache-Control"), "public, no-cache");
+      assert.equal(res.headers.has("Content-Security-Policy"), path === "index.html");
     }
     const joins = stats.prepareSql.filter((sql) => sql.includes("game_version_files")).length;
     const checks = stats.prepareSql.filter((sql) =>

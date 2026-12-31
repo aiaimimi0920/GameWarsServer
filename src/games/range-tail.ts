@@ -5,6 +5,7 @@ import {
   type PrefixTail,
   trackBlobPut,
   warmLateSeek,
+  wholePrefix,
 } from "./range";
 
 // 每个公开块只有一个尾段缓存键。实例间可互相覆盖，故命中必须核对相对区间及总长。
@@ -12,7 +13,46 @@ type Tail = { start: number; size: number };
 const byBucket = new WeakMap<R2Bucket, Map<string, Tail>>();
 const MAX_HINTS = 64;
 const TAIL_LOOKUP_BUDGET_MS = 20;
-const tailKey = (key: Request) => `${key.url}/tail-v1`;
+const tailKey = (url: string) => `${url}/tail-v1`;
+
+// 只比较本次探测前后的成功写入代次，不据此判 HIT。提示淘汰最多多做一次回填。
+const wholeWrites = new WeakMap<R2Bucket, Map<string, { size: number }>>();
+
+export function lastWholeWrite(bucket: R2Bucket, key: string, size: number) {
+  const entry = wholeWrites.get(bucket)?.get(key);
+  if (entry?.size === size) return entry;
+}
+
+function remember<T>(
+  table: WeakMap<R2Bucket, Map<string, T>>,
+  bucket: R2Bucket,
+  key: string,
+  hint: T,
+) {
+  let hints = table.get(bucket);
+  if (!hints) {
+    hints = new Map();
+    table.set(bucket, hints);
+  }
+  hints.delete(key);
+  if (hints.size >= MAX_HINTS) {
+    const oldest = hints.keys().next().value;
+    if (oldest !== undefined) hints.delete(oldest);
+  }
+  hints.set(key, hint);
+}
+
+async function writeWhole(
+  bucket: R2Bucket,
+  r2Key: string,
+  cache: Cache,
+  key: Request,
+  size: number,
+  response: Response,
+) {
+  await cache.put(key, response);
+  remember(wholeWrites, bucket, r2Key, { size });
+}
 
 export function cachedBody(
   body: ReadableStream | ArrayBuffer | Uint8Array,
@@ -55,13 +95,13 @@ export function prefixPlan(
   key: string,
   size: number,
   range: { offset: number; length: number },
-) {
+): { start: number; previous?: Tail } | undefined {
   // 精确尾窗已有独立的复用路径；回跳需向前扩读时不让前台等待无关字节。
-  if (!range.offset) return true;
-  if (range.offset + range.length >= size || !warmLateSeek(size, range)) return false;
+  if (wholePrefix(size, range)) return { start: 0 };
+  if (range.offset + range.length >= size || !warmLateSeek(size, range)) return;
   const previous = previousTail(bucket, key, size, range.offset, range.length);
-  if (!previous) return true;
-  return range.offset === Math.ceil(size / 2) ? previous : false;
+  if (!previous) return { start: range.offset };
+  if (range.offset === Math.ceil(size / 2)) return { start: range.offset, previous };
 }
 
 // 中点没有额外的前段缺口。先核对尾段，失效时仍能用一次顺读同时满足前台和回填。
@@ -74,7 +114,7 @@ export async function prepareTail(
   { size, start }: Tail,
   { offset, length }: { offset: number; length: number },
 ): Promise<PrefixTail | undefined> {
-  const lookup = matchTail(bucket, r2Key, cache, key, size, {
+  const lookup = matchTail(bucket, r2Key, cache, key.url, size, {
     offset: start,
     length: size - start,
   })?.catch(() => undefined);
@@ -117,7 +157,7 @@ export function storeBlobSpan(
   const response = cachedBody(body, size - start, contentType);
   const put = start
     ? storeTail(bucket, r2Key, cache, key, size, start, response)
-    : cache.put(key, response);
+    : writeWhole(bucket, r2Key, cache, key, size, response);
   return body instanceof ArrayBuffer && body.byteLength === size - start
     ? trackBlobPut(bucket, r2Key, size, body, put)
     : put;
@@ -216,7 +256,7 @@ async function warmRange(
   if (previous) {
     // 同键可能已被别的实例覆盖。只有总长和响应头仍匹配时才拼接，否则按原计划回填。
     let suffixStart = previous.start;
-    let suffix = await matchTail(bucket, r2Key, cache, key, size, {
+    let suffix = await matchTail(bucket, r2Key, cache, key.url, size, {
       offset: previous.start,
       length: size - previous.start,
     });
@@ -264,7 +304,7 @@ async function warmRange(
   }
   const response = cachedBody(object.body, length, contentType);
   if (!start) {
-    await cache.put(key, response);
+    await writeWhole(bucket, r2Key, cache, key, size, response);
     byBucket.get(bucket)?.delete(r2Key);
     return;
   }
@@ -358,30 +398,20 @@ async function storeTail(
   response: Response,
 ) {
   try {
-    await cache.put(new Request(tailKey(key)), response);
+    await cache.put(new Request(tailKey(key.url)), response);
   } finally {
     // 缓存实现可能在读正文前就拒绝写入；不能让未消费的分支拖住客户端取消。
     if (!response.bodyUsed && response.body && !response.body.locked) await response.body.cancel();
   }
   // 只在写入成功后记录定位信息，不跨请求保存正文或授权。
-  let hints = byBucket.get(bucket);
-  if (!hints) {
-    hints = new Map();
-    byBucket.set(bucket, hints);
-  }
-  hints.delete(r2Key);
-  if (hints.size >= MAX_HINTS) {
-    const oldest = hints.keys().next().value;
-    if (oldest !== undefined) hints.delete(oldest);
-  }
-  hints.set(r2Key, { start, size });
+  remember(byBucket, bucket, r2Key, { start, size });
 }
 
 export function matchTail(
   bucket: R2Bucket,
   r2Key: string,
   cache: Cache,
-  key: Request,
+  url: string,
   size: number,
   range: { offset: number; length: number },
 ) {
@@ -394,7 +424,7 @@ export function matchTail(
   // 完整尾窗就是此缓存键的全部正文，无需边缘节点支持 Range。子窗仍须精确匹配 206。
   const whole = start === 0 && range.length === length;
   const lookup = new Request(
-    tailKey(key),
+    tailKey(url),
     whole ? undefined : { headers: { Range: `bytes=${start}-${end}` } },
   );
   return cache.match(lookup).then(async (hit) => {

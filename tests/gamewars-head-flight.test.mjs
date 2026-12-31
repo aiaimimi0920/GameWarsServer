@@ -14,6 +14,86 @@ function probe(worker, pub, env, ctx, headers, origin = "https://gamewars.test")
   return worker.fetch(new Request(url, { method: "HEAD", headers }), env, ctx);
 }
 
+test("小块 GET 校验完成后，慢写期间的 HEAD 不查边缘或 R2，写失败后恢复探测", {
+  timeout: 15000,
+}, async (t) => {
+  const f = await fixture();
+  const opened = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const putting = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  try {
+    const worker = await hostWorker();
+    const html = "small-head".repeat(4096);
+    const a = await seedPublishedWithHtml(f, { slug: "small-head-a", html });
+    const b = await seedPublishedWithHtml(f, { slug: "small-head-b", html });
+    const { ctx, drain } = makeExecCtx();
+    let matches = 0;
+    let heads = 0;
+    const cache = {
+      async match() {
+        matches++;
+      },
+      async put(_, res) {
+        await res.arrayBuffer();
+        putting.resolve();
+        await finish.promise;
+        throw new Error("CACHE_UNAVAILABLE");
+      },
+    };
+    const env = {
+      ...f.env,
+      OBJECTS: {
+        async get(key) {
+          opened.resolve();
+          await release.promise;
+          return f.bucket.get(key);
+        },
+        async head(key) {
+          heads++;
+          return f.bucket.head(key);
+        },
+      },
+    };
+    await withMockCaches(cache, async () => {
+      const url = `https://gamewars.test/v1/games/play/${a.pubId}/index.html`;
+      const get = worker.fetch(new Request(url), env, ctx);
+      await opened.promise;
+      // 不等正在读取的小块，不把未验证的 Promise 当作存在证明。
+      assert.equal((await probe(worker, b, env, ctx)).status, 200);
+      assert.deepEqual([matches, heads], [2, 1]);
+      release.resolve();
+      assert.equal(await (await get).text(), html);
+      await putting.promise;
+      for (let i = 0; i < 4; i++) {
+        const result = await probe(worker, b, env, ctx, { Range: "bytes=1-2" });
+        assert.equal(result.status, 200);
+        assert.equal(result.body, null);
+        assert.equal(result.headers.get("Content-Length"), String(html.length));
+        assert.equal(result.headers.get("Content-Range"), null);
+        assert.notEqual(result.headers.get("X-GameWars-Blob-Cache"), "HIT");
+      }
+      t.diagnostic(`4 HEAD during put: edge=${matches - 2}, R2 HEAD=${heads - 1}`);
+      assert.deepEqual([matches, heads], [2, 1]);
+      const other = { ...env, OBJECTS: { head: async () => null } };
+      assert.equal((await probe(worker, b, other, ctx)).status, 404);
+      await f.db
+        .prepare("UPDATE game_publications SET state='unlisted' WHERE id=?")
+        .bind(a.pubId)
+        .run();
+      assert.equal((await probe(worker, a, env, ctx)).status, 410);
+      finish.resolve();
+      assert.equal(await drain(), 0);
+      assert.equal((await probe(worker, b, env, ctx)).status, 200);
+      assert.deepEqual([matches, heads], [4, 2]);
+    });
+  } finally {
+    release.resolve();
+    finish.resolve();
+    await f.dispose();
+  }
+});
+
 for (const hot of [false, true]) {
   test(`并发 HEAD 独立检查发布，仅共用一次${hot ? "热" : "冷"}探测`, {
     timeout: 15000,

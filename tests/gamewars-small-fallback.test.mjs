@@ -287,6 +287,25 @@ for (const [scenario, limit, restore, missing] of [
           assert.equal(res.status, 200);
           assert.equal((await res.arrayBuffer()).byteLength, fill.bytes.length);
         }
+        if (limit === "bytes" && !restore) {
+          // 复用已经占满的 16 MiB 预算；中等块从起点探测也只能读取所需的两个字节。
+          const medium = await seedPublishedWithHtml(f, {
+            slug: "medium-no-budget",
+            html: `AB${"v".repeat(65535)}`,
+          });
+          const spans = [];
+          const OBJECTS = {
+            async get(key, opts) {
+              spans.push(opts?.range ?? null);
+              return f.bucket.get(key, opts);
+            },
+          };
+          const req = new Request(url(medium), { headers: { Range: "bytes=0-1" } });
+          const probe = await worker.fetch(req, { ...f.env, OBJECTS }, ctx);
+          assert.equal(probe.status, 206);
+          assert.equal(await probe.text(), "AB");
+          assert.deepEqual(spans, [{ offset: 0, length: 2 }]);
+        }
         const get = (pub, range) =>
           worker.fetch(new Request(url(pub), { headers: range ? { Range: range } : {} }), env, ctx);
         const first = get(a);

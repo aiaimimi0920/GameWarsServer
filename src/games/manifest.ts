@@ -127,28 +127,26 @@ export function parseGameControls(raw: unknown): GameControl[] {
   return [...seen];
 }
 
+const GAME_PATH_CHARS = /^[A-Za-z0-9._/-]+$/;
+// 段边界之间不能是空串、单点或双点；不为每个路径创建分段数组。
+const INVALID_GAME_SEGMENT = /(?:^|\/)\.{0,2}(?:\/|$)/;
+
 export function safeGamePath(raw: unknown): string {
   if (
     typeof raw !== "string" ||
     raw.length < 1 ||
     raw.length > 180 ||
-    raw.startsWith("/") ||
-    raw.includes("\\")
+    !GAME_PATH_CHARS.test(raw) ||
+    INVALID_GAME_SEGMENT.test(raw)
   ) {
     throw new HttpError(400, "INVALID_GAME_FILE_PATH");
-  }
-  for (const segment of raw.split("/")) {
-    if (!segment || segment === "." || segment === ".." || !/^[A-Za-z0-9._-]+$/.test(segment)) {
-      throw new HttpError(400, "INVALID_GAME_FILE_PATH");
-    }
   }
   return raw;
 }
 
 export function knownGameContentType(filePath: string): string | undefined {
-  const lower = filePath.toLowerCase();
-  const dot = lower.lastIndexOf(".");
-  const ext = dot >= 0 ? lower.slice(dot) : "";
+  const dot = filePath.lastIndexOf(".");
+  const ext = dot >= 0 ? filePath.slice(dot).toLowerCase() : "";
   return MIME_BY_EXT[ext];
 }
 
@@ -221,20 +219,31 @@ export function validateGameBundleInput(
   }
 
   const requireFile = (p: unknown, expectedExt?: string): ValidatedGameFile => {
-    const clean = safeGamePath(p);
+    // 精确命中的键已通过文件表的路径校验；未命中仍先区分非法路径与错误扩展名。
+    const found = typeof p === "string" ? fileMap.get(p) : undefined;
+    const clean = found?.path ?? safeGamePath(p);
     if (expectedExt && !clean.toLowerCase().endsWith(expectedExt)) {
       throw new HttpError(422, "INVALID_GAME_MANIFEST_REF");
     }
-    const found = fileMap.get(clean);
     if (!found) throw new HttpError(422, "MISSING_REFERENCED_GAME_FILE");
     return found;
   };
 
-  requireFile(entry, ".html");
+  const entryFile = requireFile(entry);
   if (!Array.isArray(m.bootFiles) || m.bootFiles.length < 1 || m.bootFiles.length > 64) {
     throw new HttpError(422, "INVALID_BOOT_FILES");
   }
-  const bootFiles = [...new Set(m.bootFiles.map((p) => requireFile(p).path))];
+  const boot = new Set<string>();
+  let baseBytes = entryFile.size;
+  for (const ref of m.bootFiles) {
+    const file = requireFile(ref);
+    if (boot.has(file.path)) continue;
+    boot.add(file.path);
+    if (file.path !== entry) baseBytes += file.size;
+  }
+  // 保留清单声明的顺序和成员；仅计算预算时隐式包含入口。
+  const bootFiles = [...boot];
+  boot.add(entry);
 
   let overviewClip: GameClipSpec | null = null;
   if (m.overviewClip !== undefined && m.overviewClip !== null) {
@@ -275,16 +284,13 @@ export function validateGameBundleInput(
     if (!Array.isArray(s.preloadFiles) || s.preloadFiles.length > 64) {
       throw new HttpError(422, "INVALID_SLICE_PRELOAD_FILES");
     }
-    const preloadFiles = [...new Set(s.preloadFiles.map((p) => requireFile(p).path))];
-    const uniqueFirstJump = new Set<string>([
-      entry,
-      ...bootFiles,
-      presetFile.path,
-      ...preloadFiles,
-    ]);
-    let preloadBytes = 0;
-    for (const filePath of uniqueFirstJump) {
-      preloadBytes += fileMap.get(filePath)?.size ?? 0;
+    const preload = new Set<string>();
+    let preloadBytes = baseBytes + (boot.has(presetFile.path) ? 0 : presetFile.size);
+    for (const ref of s.preloadFiles) {
+      const file = requireFile(ref);
+      if (preload.has(file.path)) continue;
+      preload.add(file.path);
+      if (file.path !== presetFile.path && !boot.has(file.path)) preloadBytes += file.size;
     }
     if (preloadBytes > MAX_SLICE_PRELOAD_BYTES) {
       throw new HttpError(422, "SLICE_PRELOAD_BUDGET_EXCEEDED");
@@ -295,7 +301,7 @@ export function validateGameBundleInput(
       loadoutTags,
       clipPath: clipFile.path,
       durationMs,
-      preloadFiles,
+      preloadFiles: [...preload],
       preloadBytes,
       presetPath: presetFile.path,
     });

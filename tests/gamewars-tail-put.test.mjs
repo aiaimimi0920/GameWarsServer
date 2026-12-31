@@ -55,6 +55,7 @@ for (const fail of [false, true]) {
         ...f.env,
         DB: afterPublicationChecks(f.db, 2, headers.resolve),
         OBJECTS: {
+          head: async () => null,
           async get(key, opts) {
             reads.push(opts?.range ?? null);
             opened.resolve();
@@ -104,6 +105,10 @@ for (const fail of [false, true]) {
           assert.equal(delayed.status, 206);
           assert.equal(await delayed.text(), html.slice(-3));
           assert.equal(reads.length, 1);
+          const head = new Request(`https://gamewars.test/v1/games/play/${b.pubId}/index.html`, {
+            method: "HEAD",
+          });
+          assert.equal((await worker.fetch(head, env, ctx)).status, 404, "尾段不能证明整块可用");
           const other = { ...env, OBJECTS: { get: async () => null } };
           assert.equal((await load(a, "bytes=-2", other)).status, 404);
           await seek(a, offset - 1, 2);

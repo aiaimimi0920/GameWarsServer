@@ -38,16 +38,16 @@ export async function publishedFile(
   pubId: string,
   path: string,
 ): Promise<FileInfo> {
-  let cache = hints.get(db);
-  if (!cache) {
-    cache = new Map();
-    hints.set(db, cache);
-  }
-  const key = `${pubId}/${path}`;
-  let cached = cache.get(key);
-  if (cached && cached.until <= Date.now()) {
-    cache.delete(key);
-    cached = undefined;
+  // 原生首屏已持有清单时，无须创建逐路径表或拼接查询键。
+  const cache = hints.get(db);
+  let cached: Hint | undefined;
+  if (cache?.size) {
+    const key = `${pubId}/${path}`;
+    cached = cache.get(key);
+    if (cached && cached.until <= Date.now()) {
+      cache.delete(key);
+      cached = undefined;
+    }
   }
   const hint = cached ?? manifestFileHint(db, pubId, path);
   if (hint) {
@@ -58,8 +58,12 @@ export async function publishedFile(
     if (!current?.available || current.version_id !== hint.versionId) {
       // 同一旧版的所有路径都已失效。只在换版/下架时扫描有界提示表，保留并发写入的新版。
       const prefix = `${pubId}/`;
-      for (const [name, entry] of cache) {
-        if (entry.versionId === hint.versionId && name.startsWith(prefix)) cache.delete(name);
+      const currentHints = hints.get(db);
+      if (currentHints) {
+        for (const [name, entry] of currentHints) {
+          if (entry.versionId === hint.versionId && name.startsWith(prefix))
+            currentHints.delete(name);
+        }
       }
       forgetManifest(db, pubId, hint.versionId);
     }
@@ -80,10 +84,15 @@ export async function publishedFile(
     throw new HttpError(404, "GAME_FILE_NOT_FOUND");
   }
   const file = { sha256: row.sha256, size: row.size, content_type: row.content_type };
-  if (cache.size >= MAX_HINTS) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
+  // 等待 D1 期间其他冷读可能已建表，不覆盖并发写入的其他路径。
+  let target = hints.get(db);
+  if (!target) {
+    target = new Map();
+    hints.set(db, target);
+  } else if (target.size >= MAX_HINTS) {
+    const oldest = target.keys().next().value;
+    if (oldest !== undefined) target.delete(oldest);
   }
-  cache.set(key, { versionId: row.version_id, until: Date.now() + 60_000, file });
+  target.set(`${pubId}/${path}`, { versionId: row.version_id, until: Date.now() + 60_000, file });
   return file;
 }

@@ -1,6 +1,6 @@
 import { exactFields, HttpError, readJson, revision, uuid } from "../http";
 import { parseEdgeTtl, type TrafficCacheEnv, withPublicEdgeCache } from "../traffic/cache";
-import { publicFeed } from "./feed-delta";
+import { publicFeed, publicFeedItem } from "./feed-delta";
 import {
   parseGameControls,
   parseGameLabel,
@@ -14,7 +14,6 @@ import { createGame, createGameVersion, submitGameVersion } from "./mutations";
 import type { ReviewConfig } from "./policy";
 import {
   getGameVersionDetail,
-  getPublicGameFeedItem,
   listMyGames,
   listOwnerGameVersions,
   listPendingGameReviews,
@@ -41,15 +40,14 @@ function uploadView(url: URL, view: "upload" | "ack"): boolean {
 
 export async function publicGameRoutes(
   request: Request,
+  url: URL,
   env: GameEnv,
   ctx?: ExecutionContext,
 ): Promise<Response | null> {
-  const url = new URL(request.url);
   if (!["GET", "HEAD"].includes(request.method)) return null;
-  const publicTtl = parseEdgeTtl(env.PUBLIC_EDGE_CACHE_SECONDS, 300);
 
   if (url.pathname === "/v1/games/feed") {
-    return publicFeed(request, url, env.DB, publicTtl, ctx);
+    return publicFeed(request, url, env.DB, parseEdgeTtl(env.PUBLIC_EDGE_CACHE_SECONDS, 300), ctx);
   }
   const feedMatch = /^\/v1\/games\/feed\/([0-9a-f-]{36})$/.exec(url.pathname);
   if (feedMatch) {
@@ -57,12 +55,8 @@ export async function publicGameRoutes(
     if (!uuid.test(pubId)) throw new HttpError(404, "NOT_FOUND");
     const cards = url.search === "?view=cards";
     if (url.search && !cards) throw new HttpError(400, "INVALID_QUERY");
-    return withPublicEdgeCache(
-      request,
-      publicTtl,
-      () => getPublicGameFeedItem(env.DB, pubId, cards),
-      ctx,
-    );
+    const publicTtl = parseEdgeTtl(env.PUBLIC_EDGE_CACHE_SECONDS, 300);
+    return withPublicEdgeCache(request, publicTtl, () => publicFeedItem(env.DB, pubId, cards), ctx);
   }
 
   const playMatch = /^\/v1\/games\/play\/([0-9a-f-]{36})\/(.+)$/.exec(url.pathname);
@@ -70,13 +64,14 @@ export async function publicGameRoutes(
     const pubId = playMatch[1] ?? "";
     const filePath = playMatch[2] ?? "";
     if (!uuid.test(pubId)) throw new HttpError(404, "NOT_FOUND");
-    return streamPublishedGameFile(request, env.DB, env.OBJECTS, pubId, filePath, ctx);
+    return streamPublishedGameFile(request, url, env.DB, env.OBJECTS, pubId, filePath, ctx);
   }
 
   const previewMatch = /^\/v1\/games\/preview\/([0-9a-f]{64})\/(.+)$/.exec(url.pathname);
   if (previewMatch) {
     return streamPreviewGameFile(
       request,
+      url,
       env.DB,
       env.OBJECTS,
       previewMatch[1] ?? "",
@@ -88,11 +83,11 @@ export async function publicGameRoutes(
 
 export async function authenticatedGameRoutes(
   request: Request,
+  url: URL,
   env: GameEnv,
   principal: string,
   ctx?: ExecutionContext,
 ): Promise<Response | null> {
-  const url = new URL(request.url);
   const { pathname } = url;
   const method = request.method;
   const key = request.headers.get("idempotency-key") ?? "";

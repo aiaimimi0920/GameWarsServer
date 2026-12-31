@@ -261,8 +261,11 @@ async function logoutCallback(request: Request, env: NAccountEnv, state: string)
   return redirect(naccountConfig(env).origin, [cookieHeader(logoutCookie, "", 0)]);
 }
 
-export async function authRoutes(request: Request, env: NAccountEnv): Promise<Response | null> {
-  const url = new URL(request.url);
+export async function authRoutes(
+  request: Request,
+  url: URL,
+  env: NAccountEnv,
+): Promise<Response | null> {
   if (!url.pathname.startsWith("/auth/")) return null;
   if (!env.NACCOUNT_ISSUER) {
     if (url.pathname === "/auth/session" && request.method === "GET")

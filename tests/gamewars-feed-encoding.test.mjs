@@ -91,7 +91,9 @@ test("首屏回源仍重查可见性，未变时不解析切片、编码卡片�
     const full = await first.text();
     const tag = tagOf(full);
     assert.equal(first.headers.get("etag"), tag);
-    assert.deepEqual([encodes, hashes], [1, 1]);
+    assert.deepEqual([encodes, hashes], [0, 1]);
+    assert.equal(cardEncodes, 2);
+    cardEncodes = 0;
     assert.equal(sliceParses, 2);
     assert.equal(manifestKeys, 1);
     sliceParses = 0;
@@ -107,7 +109,7 @@ test("首屏回源仍重查可见性，未变时不解析切片、编码卡片�
     assert.equal(await head.text(), "");
     assert.equal(await (await get()).text(), full);
     assert.equal(stats.prepareSql.filter((sql) => sql.includes(" AS files_json")).length, 4);
-    assert.deepEqual([encodes, hashes], [1, 1]);
+    assert.deepEqual([encodes, hashes], [0, 1]);
     t.diagnostic(`3 hot reads: slice parses=${sliceParses}, card encodes=${cardEncodes}`);
     assert.deepEqual([sliceParses, cardEncodes], [0, 0]);
     assert.equal(manifestKeys, 1, "304、HEAD 和完整热读均不重复编码清单键");
@@ -122,9 +124,11 @@ test("首屏回源仍重查可见性，未变时不解析切片、编码卡片�
     const revised = await changed.text();
     assert.notEqual(revised, full);
     assert.equal(changed.headers.get("etag"), tagOf(revised));
-    assert.deepEqual([encodes, hashes], [2, 2]);
+    assert.deepEqual([encodes, hashes], [0, 2]);
+    assert.equal(cardEncodes, 1);
     assert.equal((await get({ "If-None-Match": tagOf(revised) })).status, 304);
-    assert.deepEqual([encodes, hashes], [2, 2]);
+    assert.deepEqual([encodes, hashes], [0, 2]);
+    assert.equal(cardEncodes, 1);
     assert.equal(sliceParses, 1);
 
     // 同一版本的切片元数据和小清单都应服从当前查询，而不是只比较 ID 和条数。
@@ -173,8 +177,9 @@ test("首屏部分变动只编码变更卡；不同增量请求直接取各自�
     const worker = await hostWorker();
     const env = { ...f.env, PUBLIC_EDGE_CACHE_SECONDS: "0" };
     const get = (headers = {}, target = url) => worker.fetch(new Request(target, { headers }), env);
-    // 同一批数据用普通分页的整页序列化作对照，包含多字节和类似 JSON 边界的用户文本。
-    const reference = async () => (await get({}, url.replace("limit=20", "limit=19"))).text();
+    // 用普通分页解析后整页序列化作对照，包含多字节和类似 JSON 边界的用户文本。
+    const reference = async () =>
+      stringify(await (await get({}, url.replace("limit=20", "limit=19"))).json());
     const initial = await reference();
     assert.equal(await (await get()).text(), initial);
     await f.db
@@ -189,7 +194,7 @@ test("首屏部分变动只编码变更卡；不同增量请求直接取各自�
     const record = (value) => {
       if (Array.isArray(value) && value.length === 512) manifestRows += value.length;
       for (const item of Array.isArray(value?.items) ? value.items : [value]) {
-        if (item?.fileCount === 512 && !item.filesUnchanged) encoded.add(item.publicationId);
+        if (item?.fileCount === 512) encoded.add(item.publicationId);
         if (item?.files?.length === 512) manifestRows += item.files.length;
       }
     };
@@ -230,8 +235,8 @@ test("首屏部分变动只编码变更卡；不同增量请求直接取各自�
     assert.equal(await (await get()).text(), updated);
     assert.equal(encoded.size, 0);
     assert.equal(manifestRows, 0);
-    // 仅剩小清单或所有清单都已裁剪时，不再逐卡分配缓冲区。
-    assert.equal(wholeDeltas, 2);
+    // 即使所有大清单都被裁剪，仍复用卡头，不再整页重新序列化。
+    assert.equal(wholeDeltas, 0);
   } finally {
     JSON.stringify = stringify;
     globalThis.Response = OriginalResponse;
@@ -345,6 +350,8 @@ test("增量回源不构造待丢弃的完整正文，单飞只共享完整页",
       assert.deepEqual(await response.json(), expected);
     };
     await check(joined, a);
+    await check(await get(a, "0", undefined, small), a);
+    await check(await get(b, "0", undefined, small), b);
     let copies = 0;
     let fullReencodes = 0;
     globalThis.Response = class extends OriginalResponse {

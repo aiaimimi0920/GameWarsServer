@@ -306,14 +306,20 @@ test("短探测触发的中等整块回填允许随后到达的 200 和 206 加�
   }
 });
 
-test("中等块首窗先发时整读共享同一次回源，首窗不等尾段", { timeout: 20000 }, async (t) => {
+for (const length of [2, 65536]) {
+  test(`中等块 ${length} B 首窗、子窗和整读共享一次回源，首窗不等尾段`, { timeout: 20000 }, (t) =>
+    checkPrefix(t, length),
+  );
+}
+
+async function checkPrefix(t, length) {
   const f = await fixture();
   const gate = Promise.withResolvers();
   const tail = Promise.withResolvers();
   try {
     const worker = await hostWorker();
     const html = `AB${"x".repeat(65534)}${"y".repeat(65534)}YZ`;
-    const pub = await seedPublishedWithHtml(f, { slug: "prefix-whole", html });
+    const pub = await seedPublishedWithHtml(f, { slug: `prefix-whole-${length}`, html });
     const { ctx, drain } = makeExecCtx();
     const edge = makeMemoryEdgeCache();
     const started = Promise.withResolvers();
@@ -331,9 +337,9 @@ test("中等块首窗先发时整读共享同一次回源，首窗不等尾段",
             size: html.length,
             body: new ReadableStream({
               async start(controller) {
-                controller.enqueue(pub.bytes.slice(0, 65536));
+                controller.enqueue(pub.bytes.slice(0, length));
                 await tail.promise;
-                controller.enqueue(pub.bytes.slice(65536));
+                controller.enqueue(pub.bytes.slice(length));
                 controller.close();
               },
             }),
@@ -341,8 +347,16 @@ test("中等块首窗先发时整读共享同一次回源，首窗不等尾段",
         },
       },
     };
+    let matches = 0;
+    const cache = {
+      ...edge.cache,
+      async match(req) {
+        matches++;
+        return edge.cache.match(req);
+      },
+    };
     await withFixedLengthStreamShim(() =>
-      withMockCaches(edge.cache, async () => {
+      withMockCaches(cache, async () => {
         const check = async (start, end) => {
           const range = start === undefined ? undefined : `bytes=${start}-${end}`;
           const res = await load(worker, pub, env, ctx, range);
@@ -353,10 +367,10 @@ test("中等块首窗先发时整读共享同一次回源，首窗不等尾段",
           );
           assert.ok((await res.text()) === (range ? html.slice(start, end + 1) : html));
         };
-        const leader = check(0, 65535);
+        const leader = check(0, length - 1);
         await started.promise;
         const late = Promise.all([check(), check(0, 131071), check(65536, 131071)]);
-        const early = Promise.all([leader, check(0, 65535), check(32768, 65535)]);
+        const early = Promise.all([leader, check(0, length - 1), check(length / 2, length - 1)]);
         await gate.promise;
         // 回归时也释放上游，避免被整读阻塞的首窗让夹具永久挂起。
         let stalled = false;
@@ -374,9 +388,12 @@ test("中等块首窗先发时整读共享同一次回源，首窗不等尾段",
         assert.equal(await drain(), 0);
         assert.equal(edge.stats().puts, 1);
         t.diagnostic(
-          `prefix first: 6 requests R2 GET=${reads.length}, bytes=${reads.reduce((n, r) => n + (r?.length ?? html.length), 0)}`,
+          `prefix ${length} B: 6 requests D1=${env.DB.checks}, match=${matches}, R2 GET=${reads.length}, bytes=${reads.reduce((n, r) => n + (r?.length ?? html.length), 0)}`,
         );
         assert.deepEqual(reads, [null]);
+        assert.equal(env.DB.checks, 6);
+        // 仅首个请求和必须优先尝试边缘命中的半块请求查缓存。
+        assert.equal(matches, 2);
         assert.equal(stalled, false);
       }),
     );
@@ -385,7 +402,7 @@ test("中等块首窗先发时整读共享同一次回源，首窗不等尾段",
     tail.resolve();
     await f.dispose();
   }
-});
+}
 
 test("workerd 并发读取 256 和 512 KiB 完整文件与短探测，正文和范围一致", {
   timeout: 20000,

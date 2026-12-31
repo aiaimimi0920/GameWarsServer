@@ -41,8 +41,7 @@ export function webCacheControl(pathname: string, versioned = false): string {
     : "public, max-age=300, stale-while-revalidate=86400";
 }
 
-export async function webRoutes(request: Request): Promise<Response | null> {
-  const url = new URL(request.url);
+export async function webRoutes(request: Request, url: URL): Promise<Response | null> {
   const { pathname } = url;
   const asset = assets[pathname];
   if (!asset || !["GET", "HEAD"].includes(request.method)) return null;

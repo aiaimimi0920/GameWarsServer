@@ -16,8 +16,7 @@ function elapsed(start: number) {
   return Math.max(0, Math.round(performance.now() - start));
 }
 
-function route(request: Request) {
-  const pathname = new URL(request.url).pathname;
+function route(pathname: string) {
   if (pathname === "/healthz") return "liveness";
   if (pathname === "/readyz" || pathname === "/readyz/games") return "readiness";
   if (pathname.startsWith("/auth/")) return "auth";
@@ -34,25 +33,26 @@ function route(request: Request) {
   return "unknown";
 }
 
-export function observeResponse(request: Request, response: Response, id: string, start: number) {
-  const headers = new Headers(response.headers);
-  headers.set("X-Request-ID", id);
-  const result = new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+export function observeResponse(
+  request: Request,
+  response: Response,
+  id: string,
+  start: number,
+  pathname = new URL(request.url).pathname,
+) {
+  // 路由只返回本次请求新建的响应；缓存或上游只共享正文，不能原样返回其只读响应。
+  response.headers.set("X-Request-ID", id);
   write({
     event: "http.response_ready",
     requestId: id,
-    route: route(request),
+    route: route(pathname),
     method: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(request.method)
       ? request.method
       : "OTHER",
-    status: result.status,
+    status: response.status,
     durationMs: elapsed(start),
   });
-  return result;
+  return response;
 }
 
 export function observeStage(

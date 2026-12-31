@@ -46,7 +46,11 @@ export function decodeSlices(raw: string, basePlay?: string) {
   );
 }
 
-export function mapFeedRow(row: FeedRow, snapshot?: ManifestSnapshot, tuples = false) {
+export function mapFeedRow(
+  row: FeedRow,
+  snapshot?: ManifestSnapshot,
+  format?: "tuples" | "packed",
+) {
   const pubId = row.publication_id;
   const basePlay = `/v1/games/play/${pubId}`;
   const overview = row.overview_clip_json ? JSON.parse(row.overview_clip_json) : null;
@@ -71,7 +75,7 @@ export function mapFeedRow(row: FeedRow, snapshot?: ManifestSnapshot, tuples = f
       : null,
     climaxSlices: slices,
     defaultSliceId: String(slices[0]?.id ?? ""),
-    ...manifestFields(row, snapshot, tuples),
+    ...manifestFields(row, snapshot, format),
     publishedAt: row.published_at,
   };
 }
@@ -84,7 +88,7 @@ interface CardInput {
 }
 
 // 直接核对本次 D1 行。文件另行核对，探针计数不是卡片字段；只在未命中时拷贝投影。
-function sameFields(row: FeedRow & { page_size: number }, old: CardInput) {
+function sameFields(row: FeedRow, old: CardInput) {
   let count = 0;
   for (const key in row) {
     if (key === "files_json" || key === "page_size") continue;
@@ -94,7 +98,31 @@ function sameFields(row: FeedRow & { page_size: number }, old: CardInput) {
   return count === old.fieldCount;
 }
 
-// 只向 D1 回传能抵消绑定开销的重复原文，每列至多一份；短字段和各不相同的游戏不加参数。
+function matchingInput(
+  row: FeedRow,
+  snapshot: ManifestSnapshot | undefined,
+  inputs?: ReadonlyMap<string, CardInput>,
+) {
+  const old = inputs?.get(row.publication_id);
+  if (!old || row.files_json === undefined) return;
+  // SQL NULL 仅表示命中本次查询捕获的文件快照，它可能与编码页来自不同代。
+  const sameFiles =
+    row.files_json === null
+      ? old.item.files && snapshot?.get(row.publication_id)?.files === old.item.files
+      : row.files_json === old.smallFiles;
+  if (sameFiles && sameFields(row, old)) return old;
+}
+
+// 详情和普通分页只借本次查询核对过的卡，不更新原生首屏的输入快照。
+export function publicItem(
+  row: FeedRow,
+  snapshot?: ManifestSnapshot,
+  inputs?: ReadonlyMap<string, CardInput>,
+) {
+  return matchingInput(row, snapshot, inputs)?.item ?? mapFeedRow(row, snapshot, "packed");
+}
+
+// 扣掉一份绑定原文后，整页至少省下 1024 个码元。短列表也可能在整页反复出现。
 function repeatedField(
   inputs: readonly (CardRow | CardInput["fields"])[],
   key: "boot_files_json" | "slices_json",
@@ -102,10 +130,15 @@ function repeatedField(
   if (inputs.length < 3) return;
   const counts = new Map<string, number>();
   let best: string | undefined;
-  let saved = 0;
+  let saved = 1023;
   for (const fields of inputs) {
     const value = fields[key];
-    if (typeof value !== "string" || value.length < 512 || value.length > 16 * 1024) continue;
+    if (
+      typeof value !== "string" ||
+      value.length > 16 * 1024 ||
+      (inputs.length - 1) * value.length <= saved
+    )
+      continue;
     const count = (counts.get(value) ?? 0) + 1;
     counts.set(value, count);
     if (count >= 3 && (count - 1) * value.length > saved) {
@@ -155,20 +188,13 @@ export function nativeCards(previous?: {
 }) {
   const inputs = new Map<string, CardInput>();
   function mapRow(row: FeedRow & { page_size: number }, snapshot?: ManifestSnapshot) {
-    const old = previous?.inputs.get(row.publication_id);
-    // SQL 返回 NULL 仅代表命中本次查询捕获的文件快照，它可能与编码页来自不同代。
-    if (
-      old &&
-      (row.files_json === null
-        ? old.item.files && snapshot?.get(row.publication_id)?.files === old.item.files
-        : row.files_json !== undefined && row.files_json === old.smallFiles) &&
-      sameFields(row, old)
-    ) {
+    const old = matchingInput(row, snapshot, previous?.inputs);
+    if (old) {
       inputs.set(row.publication_id, old);
       return old.item;
     }
     const { files_json, page_size: _size, ...fields } = row;
-    const item = mapFeedRow(row, snapshot, true);
+    const item = mapFeedRow(row, snapshot, "packed");
     const smallFiles = row.file_count < MIN_REUSED_FILES ? (files_json ?? undefined) : undefined;
     const values = Object.values(fields);
     const units = values.reduce<number>(

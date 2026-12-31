@@ -7,12 +7,20 @@ const MAX_SHARED_READS = 32;
 type BlobRef = { sha256: string; size: number };
 const sharedReads = new Map<
   string,
-  { bucket: R2Bucket; size: number; bytes: Promise<ArrayBuffer> }
+  { bucket: R2Bucket; size: number; bytes: Promise<ArrayBuffer>; ready: boolean }
 >();
 
-export function pendingSmallBlob(bucket: R2Bucket, file: BlobRef) {
+function sharedRead(bucket: R2Bucket, file: BlobRef) {
   const read = sharedReads.get(file.sha256);
-  return read?.bucket === bucket && read.size === file.size ? read.bytes : undefined;
+  return read?.bucket === bucket && read.size === file.size ? read : undefined;
+}
+
+export function pendingSmallBlob(bucket: R2Bucket, file: BlobRef) {
+  return sharedRead(bucket, file)?.bytes;
+}
+
+export function readySmallBlob(bucket: R2Bucket, file: BlobRef) {
+  return sharedRead(bucket, file)?.ready === true;
 }
 
 // 调用方先预检回填预算；登记和占用预算之间不能 await，写缓存结束后一起释放。
@@ -32,8 +40,9 @@ export function openSmallBlob(
   const { streams, bytes } = pending
     ? { streams: undefined, bytes: pending }
     : readSmallBlob(bucket, r2Key, file, !!partial);
-  sharedReads.set(file.sha256, { bucket, size: file.size, bytes });
-  return { streams, bytes, release: () => sharedReads.delete(file.sha256) };
+  const state = { bucket, size: file.size, bytes, ready: false };
+  sharedReads.set(file.sha256, state);
+  return { streams, bytes, state, release: () => sharedReads.delete(file.sha256) };
 }
 
 function readSmallBlob(bucket: R2Bucket, r2Key: string, file: BlobRef, partial: boolean) {

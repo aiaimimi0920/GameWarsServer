@@ -57,19 +57,17 @@ export function ifNoneMatch(request: Request, etag: string): boolean {
   if (!header || header.length > MAX_IF_NONE_MATCH_LENGTH) return false;
   if (header === etag || header.trim() === "*") return true;
   const target = normalizeTag(etag);
-  let current = "";
+  let start = 0;
   let inQuotes = false;
   for (let i = 0; i < header.length; i++) {
     const ch = header[i] ?? "";
     if (ch === '"') inQuotes = !inQuotes;
     if (ch === "," && !inQuotes) {
-      if (normalizeTag(current) === target) return true;
-      current = "";
-    } else {
-      current += ch;
+      if (normalizeTag(header.slice(start, i)) === target) return true;
+      start = i + 1;
     }
   }
-  return normalizeTag(current) === target;
+  return normalizeTag(header.slice(start)) === target;
 }
 
 export function notModified(headers: HeadersInit): Response {
@@ -95,13 +93,32 @@ export class PublicJsonBody {
   static async fromEncodedJson(bytes: Uint8Array) {
     return new PublicJsonBody(bytes, await etagOf(bytes));
   }
+
+  // 分段只来自不可变的公开正文视图和固定 JSON 边界。重拼只闭包引用这些段和
+  // 从首份完整字节生成的标签，不让调用方单独指定标签，也不常驻拼接后的副本。
+  static async fromEncodedParts(...parts: Uint8Array[]) {
+    const size = parts.reduce((n, part) => n + part.length, 0);
+    const join = () => {
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const part of parts) {
+        bytes.set(part, offset);
+        offset += part.length;
+      }
+      return bytes;
+    };
+    const body = await PublicJsonBody.fromEncodedJson(join());
+    const { etag } = body;
+    return { body, rebuild: async () => new PublicJsonBody(join(), etag) };
+  }
 }
 
-// 已重新核实源数据，且标签来自该表示之前编码的完整正文。仅无边缘填充的条件请求可省去再编码。
+// 标签来自已复核表示的完整正文。请求级投影仅供无边缘填充的 GET 使用，不进入单飞或缓存。
 export class RevalidatedJson {
   constructor(
     readonly etag: string,
     readonly encode: () => Promise<PublicJsonBody>,
+    readonly projectWithoutBody?: (headers: Headers) => Promise<Response>,
   ) {}
 }
 
@@ -119,20 +136,35 @@ interface Flight {
 const flights = new Map<string, Flight>();
 const MAX_FLIGHTS = 32;
 
+function encodeBody(value: unknown) {
+  if (value instanceof RevalidatedJson) return value.encode();
+  return PublicJsonBody.encode(value);
+}
+
 async function encodePublicJson(value: unknown, cacheControl: string): Promise<PublicJson> {
-  const resolved = value instanceof RevalidatedJson ? await value.encode() : value;
-  const body =
-    resolved instanceof PublicJsonBody ? resolved : await PublicJsonBody.encode(resolved);
+  const body = value instanceof PublicJsonBody ? value : await encodeBody(value);
   return { bytes: body.bytes, etag: body.etag, cacheControl };
 }
 
-function publicHeaders(data: Pick<PublicJson, "etag" | "cacheControl">) {
-  return new Headers({
-    "Content-Type": "application/json",
-    "Cache-Control": data.cacheControl,
+function publicFields(etag: string, cacheControl: string, miss = false) {
+  const fields: Record<string, string> = {
+    "Cache-Control": cacheControl,
     "X-Content-Type-Options": "nosniff",
-    ETag: data.etag,
-  });
+    ETag: etag,
+  };
+  if (miss) fields["X-Traffic-Cache"] = "MISS";
+  return fields;
+}
+
+// 自己生成的响应只有公开字段，无需像边缘命中那样复制并过滤实体头、内部头。
+function freshNotModified(etag: string, cacheControl: string, miss = false) {
+  return new Response(null, { status: 304, headers: publicFields(etag, cacheControl, miss) });
+}
+
+function jsonFields(etag: string, cacheControl: string, miss = false) {
+  const fields = publicFields(etag, cacheControl, miss);
+  fields["Content-Type"] = "application/json";
+  return fields;
 }
 
 // 仅在本次请求需要正文时投影；共享字节只读，命中的边缘流由投影消费或取消。
@@ -141,12 +173,21 @@ type JsonProjection = (
   body: Uint8Array | ReadableStream | null,
 ) => Promise<Response>;
 
-function serveJson(request: Request, data: PublicJson, project?: JsonProjection, miss = false) {
-  const headers = publicHeaders(data);
-  if (miss) headers.set("X-Traffic-Cache", "MISS");
-  if (ifNoneMatch(request, data.etag)) return notModified(headers);
+function serveJson(
+  request: Request,
+  data: PublicJsonBody,
+  cacheControl: string,
+  project?: JsonProjection,
+  miss = false,
+) {
+  if (ifNoneMatch(request, data.etag)) {
+    return freshNotModified(data.etag, cacheControl, miss);
+  }
+  const headers = jsonFields(data.etag, cacheControl, miss);
   if (request.method === "HEAD") return new Response(null, { headers });
-  return project ? project(headers, data.bytes) : new Response(data.bytes, { headers });
+  return project
+    ? project(new Headers(headers), data.bytes)
+    : new Response(data.bytes, { headers });
 }
 
 export function defaultEdgeCache(): Cache | null {
@@ -174,7 +215,7 @@ function fill(
     .then(async (data) => {
       // 发布、下架或互动成功后，旧查询即便较晚返回也不能回填。
       if (flights.get(key.url) !== flight) return;
-      const headers = publicHeaders(data);
+      const headers = new Headers(jsonFields(data.etag, data.cacheControl));
       headers.set(INTERNAL_DOWNSTREAM_CC, data.cacheControl);
       headers.set(INTERNAL_FRESH_UNTIL, String(Date.now() + seconds * 1000));
       headers.set("Cache-Control", `public, s-maxage=${seconds + Math.min(seconds * 5, 600)}`);
@@ -203,22 +244,32 @@ export async function withPublicEdgeCache(
     freshSeconds > 0 && ["GET", "HEAD"].includes(request.method) ? defaultEdgeCache() : null;
   if (!cache) {
     const value = await load();
-    if (value instanceof RevalidatedJson && ifNoneMatch(request, value.etag)) {
-      return notModified(publicHeaders({ etag: value.etag, cacheControl }));
+    if (value instanceof RevalidatedJson) {
+      if (ifNoneMatch(request, value.etag)) return freshNotModified(value.etag, cacheControl);
+      if (request.method === "HEAD") {
+        return new Response(null, { headers: jsonFields(value.etag, cacheControl) });
+      }
+      if (request.method === "GET" && project && value.projectWithoutBody) {
+        return value.projectWithoutBody(new Headers(jsonFields(value.etag, cacheControl)));
+      }
     }
-    return serveJson(request, await encodePublicJson(value, cacheControl), project);
+    const body = value instanceof PublicJsonBody ? value : await encodeBody(value);
+    return serveJson(request, body, cacheControl, project);
   }
   const key = new Request(cacheUrl);
   // 只有已确认 MISS 的回源可直接加入；后台刷新时仍让每位读者立即读取边缘旧页。
   const pending = flights.get(key.url);
-  if (pending?.source === "miss") return serveJson(request, await pending.result, project, true);
+  if (pending?.source === "miss") {
+    const data = await pending.result;
+    return serveJson(request, data, data.cacheControl, project, true);
+  }
   const hit = await cache.match(key);
   if (!hit) {
     const data =
       flights.size >= MAX_FLIGHTS && !flights.has(key.url)
         ? await encodePublicJson(await load(), cacheControl)
         : await fill(cache, key, "miss", freshSeconds, load, cacheControl, ctx);
-    return serveJson(request, data, project, true);
+    return serveJson(request, data, data.cacheControl, project, true);
   }
   const freshUntil = Number(hit.headers.get(INTERNAL_FRESH_UNTIL) ?? "0");
   const isStale = freshUntil > 0 && Date.now() >= freshUntil;

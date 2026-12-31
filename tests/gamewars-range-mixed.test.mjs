@@ -250,6 +250,7 @@ test("短探测可以复用在途首窗或续窗，但不等待超过两倍的�
       [0, pub],
       [131072, pub],
       [0, medium],
+      [2, medium],
     ]) {
       const url = `https://gamewars.test/v1/games/play/${asset.pubId}/index.html`;
       const size = asset.bytes.byteLength;
@@ -258,15 +259,19 @@ test("短探测可以复用在途首窗或续窗，但不等待超过两倍的�
       const { ctx, drain } = makeExecCtx();
       const reads = [];
       const edge = makeMemoryEdgeCache();
+      const delivered = Promise.withResolvers();
+      const shortRange = `bytes=${offset + 3}-${offset + 3 + 8191 - 1}`;
       let misses = 0;
       const cache = {
         ...edge.cache,
-        async match() {
-          if (++misses === 9) setImmediate(gate.resolve);
+        async match(request) {
+          // 模拟慢 MISS：等到 16 KiB 窗口交付后才返回，此时再合并已经太晚。
+          if (++misses > 1 && request.headers.get("Range") !== shortRange) await delivered.promise;
         },
       };
       const env = {
         ...f.env,
+        DB: afterPublicationChecks(f.db, 9, gate.resolve),
         OBJECTS: {
           async get(key, opts) {
             reads.push(opts?.range ?? null);
@@ -294,21 +299,23 @@ test("短探测可以复用在途首窗或续窗，但不等待超过两倍的�
       try {
         await withFixedLengthStreamShim(() =>
           withMockCaches(cache, async () => {
-            const leader = read(0, 16384);
+            const leader = read(0, 16384).finally(delivered.resolve);
             await started.promise;
             const probes = [0, 1, 257, 1025, 3001, 4097, 8192].map((delta) => read(delta, 8192));
             await Promise.all([leader, ...probes, read(3, 8191)]);
+            assert.equal(env.DB.checks, 9);
             assert.equal(await drain(), 0);
-            assert.equal(edge.stats().puts, offset === 0 ? 1 : 0);
+            assert.equal(edge.stats().puts, offset <= 2 ? 1 : 0);
           }),
         );
       } finally {
         gate.resolve();
       }
       t.diagnostic(
-        `9 mixed size=${size} offset=${offset}: R2 GET=${reads.length}, requested bytes=${reads.reduce((sum, r) => sum + (r?.length ?? size), 0)}`,
+        `9 mixed size=${size} offset=${offset}: match=${misses}, R2 GET=${reads.length}, requested bytes=${reads.reduce((sum, r) => sum + (r?.length ?? size), 0)}`,
       );
       results.push(reads);
+      assert.equal(misses, 2);
     }
     assert.deepEqual(results, [
       [null, { offset: 3, length: 8191 }],
@@ -317,6 +324,7 @@ test("短探测可以复用在途首窗或续窗，但不等待超过两倍的�
         { offset: 131075, length: 8191 },
       ],
       [null, { offset: 3, length: 8191 }],
+      [null, { offset: 5, length: 8191 }],
     ]);
   } finally {
     await f.dispose();

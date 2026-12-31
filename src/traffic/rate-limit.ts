@@ -105,13 +105,13 @@ export async function enforceTrafficGuard(
   request: Request,
   env: TrafficLimitEnv,
   now = Date.now(),
-): Promise<void> {
+): Promise<URL> {
   if (request.url.length > MAX_URL_LENGTH) {
     throw new HttpError(414, "URI_TOO_LONG");
   }
-  const pathname = new URL(request.url).pathname;
-  const bucket = classifyBucket(request, pathname);
-  if (!bucket) return;
+  const url = new URL(request.url);
+  const bucket = classifyBucket(request, url.pathname);
+  if (!bucket) return url;
 
   const clientKey = normalizeClientIp(request.headers.get("CF-Connecting-IP"));
   const nativeBinding =
@@ -126,7 +126,7 @@ export async function enforceTrafficGuard(
       const outcome = await nativeBinding.limit({ key: `${bucket}:local` });
       if (!outcome.success) throw new RateLimitError(10);
     }
-    return;
+    return url;
   }
 
   const scopedKey = `${bucket}:${clientKey}`;
@@ -142,4 +142,5 @@ export async function enforceTrafficGuard(
     const outcome = await nativeBinding.limit({ key: scopedKey });
     if (!outcome.success) throw new RateLimitError(10);
   }
+  return url;
 }

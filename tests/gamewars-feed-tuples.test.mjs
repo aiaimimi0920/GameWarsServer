@@ -24,7 +24,98 @@ function asTuples(page) {
   return page;
 }
 
-test("紧凑首屏冷查与两种格式切换：清单不重查，详情、卡片和播放仍按原契约", async () => {
+test("单份大清单直写对象或元组正文，带转义和多字节的历史路径回退到标准编码", async () => {
+  const f = await fixture({ identity: false });
+  const stringify = JSON.stringify;
+  const set = Uint8Array.prototype.set;
+  try {
+    const a = await seedPublishedWithHtml(f, { slug: "tuple-single", html: "aaaa" });
+    await f.db.batch([
+      f.db
+        .prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<63)
+          INSERT INTO game_version_files SELECT ?, 'assets/'||n||'.bin', ?, 4,
+          'application/octet-stream' FROM seq`)
+        .bind(a.verId, a.sha),
+      // D1 仅约束摘要长度，历史值内的分隔符不得被当作字段边界。
+      f.db
+        .prepare(
+          "UPDATE game_version_files SET sha256=?,size=33554432 WHERE version_id=? AND path='assets/2.bin'",
+        )
+        .bind(",],[".repeat(16), a.verId),
+      f.db
+        .prepare("UPDATE game_versions SET file_count=64,total_bytes=33554684 WHERE id=?")
+        .bind(a.verId),
+    ]);
+    const worker = await hostWorker();
+    let encodes = 0;
+    JSON.stringify = (value, ...rest) => {
+      if (value?.length === 64 && Array.isArray(value[0])) encodes++;
+      if (value?.items?.[0]?.files?.length === 64) encodes++;
+      return stringify(value, ...rest);
+    };
+    let path = "assets/1.bin";
+    for (const name of [path, 'assets/"quoted".bin', "assets/场景.bin"]) {
+      if (name !== path) {
+        await f.db
+          .prepare("UPDATE game_version_files SET path=? WHERE version_id=? AND path=?")
+          .bind(name, a.verId, path)
+          .run();
+        path = name;
+      }
+      const env = { ...f.env, DB: wrapDb(f.db).db, PUBLIC_EDGE_CACHE_SECONDS: "0" };
+      const legacy = await worker.fetch(new Request(`${base}?limit=19`), env);
+      const objects = await legacy.text();
+      let copies = 0;
+      Uint8Array.prototype.set = function (chunk, offset) {
+        // [{"path":... 只统计单份对象清单的整段拷贝，排除外层 Response 及字段前缀。
+        if (
+          chunk.length > 4096 &&
+          chunk[0] === 91 &&
+          chunk[1] === 123 &&
+          offset > 9 &&
+          new TextDecoder().decode(this.subarray(offset - 9, offset)) === ',"files":'
+        )
+          copies++;
+        return set.call(this, chunk, offset);
+      };
+      const native = await worker.fetch(new Request(url), env);
+      Uint8Array.prototype.set = set;
+      assert.equal(copies, name === "assets/1.bin" ? 0 : 1);
+      assert.equal(await native.text(), objects);
+      assert.equal(native.headers.get("etag"), tagOf(objects));
+      const expected = stringify(asTuples(JSON.parse(objects)));
+      encodes = 0;
+      const response = await worker.fetch(new Request(url, { headers: compact }), env);
+      assert.equal(await response.text(), expected);
+      assert.equal(response.headers.get("etag"), tagOf(expected));
+      assert.equal(encodes, name === "assets/1.bin" ? 0 : 1);
+      if (name === "assets/1.bin") {
+        await f.db.prepare("UPDATE game_versions SET file_count=65 WHERE id=?").bind(a.verId).run();
+        const delta = await worker.fetch(
+          new Request(url, {
+            headers: {
+              ...compact,
+              "If-None-Match": tagOf(expected),
+              "X-GameWars-Known-Manifests": `${a.pubId}:${a.verId}`,
+            },
+          }),
+          env,
+        );
+        const item = (await delta.json()).items[0];
+        assert.equal(item.fileCount, 65);
+        assert.equal(item.files.length, 64, "不能按错误的声明行数省略文件表");
+        assert.equal(item.filesUnchanged, undefined);
+        await f.db.prepare("UPDATE game_versions SET file_count=64 WHERE id=?").bind(a.verId).run();
+      }
+    }
+  } finally {
+    Uint8Array.prototype.set = set;
+    JSON.stringify = stringify;
+    await f.dispose();
+  }
+});
+
+test("紧凑首屏冷查与两种格式切换：清单不重查，详情、卡片和播放仍按原契约", async (t) => {
   const f = await fixture();
   try {
     const a = await seedPublishedWithHtml(f, { slug: "tuple-a", html: "aaaa" });
@@ -35,7 +126,7 @@ test("紧凑首屏冷查与两种格式切换：清单不重查，详情、卡�
         f.db
           .prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<511)
             INSERT INTO game_version_files (version_id, path, sha256, size, content_type)
-            SELECT ?, 'assets/'||n||'.bin', ?, 4, 'application/octet-stream' FROM seq`)
+            SELECT ?, 'assets/'||n||CASE WHEN n=2 THEN '.bin.bin' ELSE '.bin' END, ?, 4, 'application/octet-stream' FROM seq`)
           .bind(game.verId, game.sha),
         f.db
           .prepare("UPDATE game_versions SET file_count=512,total_bytes=2048 WHERE id=?")
@@ -58,17 +149,66 @@ test("紧凑首屏冷查与两种格式切换：清单不重查，详情、卡�
     const first = await get(url, compact);
     assert.equal(first.headers.get(format), "tuples-v1");
     assert.equal(first.headers.get("etag"), tagOf(expected));
+    const hint = "X-GameWars-Feed-Bytes";
+    assert.equal(first.headers.get(hint), String(Buffer.byteLength(expected)));
     assert.ok((await first.text()) === expected);
     assert.equal(Buffer.byteLength(legacy) - Buffer.byteLength(expected), 23 * 1025);
     assert.deepEqual(reused, [0, 0]);
 
-    const play = await get(`https://gamewars.test/v1/games/play/${a.pubId}/assets/1.bin`, {
-      "If-None-Match": `"${a.sha.slice(0, 32)}"`,
-    });
-    assert.equal(play.status, 304);
-    assert.ok(!stats.prepareSql.at(-1).includes("game_version_files"));
-    const detail = await (await get(`${base}/${a.pubId}`, compact)).json();
-    assert.deepEqual(detail.files[0], { path: "assets/1.bin", sha256: a.sha, size: 4 });
+    const parse = JSON.parse;
+    let decoded = 0;
+    const decode = TextDecoder.prototype.decode;
+    let digests = 0;
+    let singles = 0;
+    try {
+      TextDecoder.prototype.decode = function (...args) {
+        const value = decode.apply(this, args);
+        if (value === a.sha) digests++;
+        return value;
+      };
+      JSON.parse = (value, ...rest) => {
+        const result = parse(value, ...rest);
+        if (Array.isArray(result) && result.length === 512) decoded++;
+        if (Array.isArray(result) && result.length === 3 && result[1] === a.sha) singles++;
+        return result;
+      };
+      const paths = ["assets/1.bin", "assets/511.bin", "index.html", "assets/2.bin.bin"];
+      const checkPlay = async (path) => {
+        const before = stats.prepareSql.length;
+        const play = await get(`https://gamewars.test/v1/games/play/${a.pubId}/${path}`, {
+          "If-None-Match": `"${a.sha.slice(0, 32)}"`,
+        });
+        assert.equal(play.status, 304);
+        assert.equal(stats.prepareSql.length, before + 1, "重复请求也要核对发布状态");
+        assert.ok(!stats.prepareSql.at(-1).includes("game_version_files"));
+      };
+      for (let i = 0; i < 24; i++) await checkPlay(paths[i % paths.length]);
+      t.diagnostic(
+        `24 interleaved assets: digests=${digests}, decoded tuples=${singles}, full=${decoded}`,
+      );
+      assert.equal(digests, paths.length);
+      assert.equal(singles, 0);
+      await checkPlay("assets/3.bin");
+      await checkPlay(paths[0]);
+      assert.equal(digests, paths.length + 2, "只保留四条，淘汰后精确重查");
+      assert.equal(singles, 0);
+      for (const path of ["assets/2.bin", "assets/1.bin.bin"]) {
+        const miss = await get(`https://gamewars.test/v1/games/play/${a.pubId}/${path}`);
+        assert.equal(miss.status, 404);
+        assert.ok(stats.prepareSql.at(-1).includes("game_version_files"));
+      }
+      assert.equal(decoded, 0, "单文件查找不展开清单");
+      const detail = await (await get(`${base}/${a.pubId}`, compact)).json();
+      assert.deepEqual(detail.files[0], { path: "assets/1.bin", sha256: a.sha, size: 4 });
+      assert.equal(decoded, 0, "详情按对象格式输出，不展开共享清单");
+      const before = digests;
+      await checkPlay("assets/4.bin");
+      assert.equal(digests, before + 1, "详情之后仍可从紧凑清单只解码一条摘要");
+      assert.equal(decoded, 0);
+    } finally {
+      TextDecoder.prototype.decode = decode;
+      JSON.parse = parse;
+    }
     const cards = await get(`${url}&view=cards`, compact);
     assert.equal(cards.headers.get(format), null);
     assert.ok((await cards.json()).items.every((item) => !("files" in item)));
@@ -80,6 +220,10 @@ test("紧凑首屏冷查与两种格式切换：清单不重查，详情、卡�
     for (const headers of [compact, {}, compact, { [format]: "tuples-v2" }, compact]) {
       const want = headers === compact ? expected : legacy;
       const res = await get(url, headers);
+      assert.equal(
+        res.headers.get(hint),
+        headers === compact ? String(Buffer.byteLength(expected)) : null,
+      );
       assert.equal(res.headers.get("etag"), tagOf(want));
       assert.ok((await res.text()) === want);
     }
@@ -97,6 +241,7 @@ test("紧凑首屏冷查与两种格式切换：清单不重查，详情、卡�
         const res = await get(url, { ...headers, "If-None-Match": `W/${tag}` });
         assert.equal(res.status, 304);
         assert.equal(res.headers.get("etag"), tag);
+        assert.equal(res.headers.get(hint), null);
       }
       assert.equal(rehashed, 0);
     } finally {
@@ -121,7 +266,10 @@ test("紧凑首屏冷查与两种格式切换：清单不重查，详情、卡�
     const known = page.items.find((item) => item.publicationId === a.pubId);
     delete known.files;
     known.filesUnchanged = true;
-    assert.deepEqual(await delta.json(), page);
+    const projected = await delta.text();
+    assert.equal(delta.headers.get(hint), String(Buffer.byteLength(projected)));
+    assert.ok(Buffer.byteLength(projected) < Buffer.byteLength(fresh));
+    assert.deepEqual(JSON.parse(projected), page);
   } finally {
     await f.dispose();
   }

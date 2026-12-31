@@ -218,10 +218,6 @@ test("上传视图只投影本次操作所需字段，跨视图重放复核当�
     assert.equal((await create(view, { ...input, label: "v2" })).status, 409);
     assert.equal((await create(view, input, "user:reviewer-1")).status, 404);
     const submitPath = `${route}/${id}/submit`;
-    for (const bad of ["?view=ack", "?view=upload&view=upload", "?view=upload&x=1"]) {
-      assert.equal((await create(bad)).status, 400);
-      assert.equal((await f.request("POST", submitPath + bad, { revision })).status, 400);
-    }
     const incomplete = await f.request("POST", submitPath + view, { revision });
     assert.equal(incomplete.status, 409);
     assert.equal(incomplete.body.error, "MISSING_GAME_BLOBS");
@@ -235,6 +231,15 @@ test("上传视图只投影本次操作所需字段，跨视图重放复核当�
     const clip = syntheticMp4(12000);
     small.files[1].size = clip.length;
     small.files[1].sha256 = createHash("sha256").update(clip).digest("hex");
+    // 查询在读正文前就被拒绝；用合法小包避免本地 HTTP 在大包仍发送时断开。
+    for (const bad of ["?view=ack", "?view=upload&view=upload", "?view=upload&x=1"]) {
+      const invalid = await create(bad, small);
+      assert.equal(invalid.status, 400);
+      assert.equal(invalid.body.error, "INVALID_QUERY");
+      const invalidSubmit = await f.request("POST", submitPath + bad, { revision });
+      assert.equal(invalidSubmit.status, 400);
+      assert.equal(invalidSubmit.body.error, "INVALID_QUERY");
+    }
     const smallKey = randomUUID();
     const created = await f.request("POST", route, small, { key: smallKey });
     assert.equal(created.status, 201);

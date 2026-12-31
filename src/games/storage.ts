@@ -1,12 +1,14 @@
 import { HttpError, json } from "../http";
-import { defaultEdgeCache, ifNoneMatch, notModified } from "../traffic/cache";
-import { blobCacheRequest, matchedBlobBody, probeBlobHead } from "./blob-head";
+import { defaultEdgeCache, ifNoneMatch } from "../traffic/cache";
+import { blobCacheUrl, matchedBlobBody, probeBlobHead } from "./blob-head";
+import { blobHeaders } from "./blob-headers";
 import { writeGameBlob } from "./blob-write";
 import { inspectMp4DurationMs, MAX_GAME_BLOB_BYTES, safeGamePath } from "./manifest";
 import { publishedFile } from "./published-file";
 import {
   downloadRange,
   exactRange,
+  hasPendingWhole,
   joinPendingRead,
   joinPrefix,
   joinWhole,
@@ -20,6 +22,7 @@ import {
 } from "./range";
 import {
   cachedBody,
+  lastWholeWrite,
   matchTail,
   prefixPlan,
   prepareTail,
@@ -169,61 +172,28 @@ export async function uploadGameBlob(
   });
 }
 
-function gameSandboxCsp(origin: string): string {
-  return [
-    "sandbox allow-scripts",
-    "default-src 'none'",
-    `script-src ${origin} 'wasm-unsafe-eval'`,
-    `style-src ${origin}`,
-    `img-src ${origin} data: blob:`,
-    `media-src ${origin} blob:`,
-    `font-src ${origin} data:`,
-    `connect-src ${origin}`,
-    `frame-ancestors ${origin}`,
-    "base-uri 'none'",
-    "form-action 'none'",
-  ].join("; ");
-}
-
 async function respondWithGameBlob(
   request: Request,
+  requestUrl: URL,
   bucket: R2Bucket,
   file: { sha256: string; size: number; content_type: string },
-  cacheControl: string,
-  allowEdgeBlobCache = false,
+  visibility: "public" | "preview",
   ctx?: ExecutionContext,
-  isPrivatePreview = false,
 ): Promise<Response> {
-  const origin = new URL(request.url).origin;
-  const etag = `"${file.sha256.slice(0, 32)}"`;
+  const allowEdgeBlobCache = visibility === "public";
+  const tag = file.sha256.slice(0, 32);
+  const etag = `"${tag}"`;
+  const headers = blobHeaders(requestUrl, file, etag, visibility);
+  // HEAD 与 downloadRange 一致忽略 Range，仍按整块标签协商，避免命中后再查缓存或 R2。
+  const withRange = request.method !== "HEAD" && request.headers.has("range");
+  if (!withRange && ifNoneMatch(request, etag)) {
+    return new Response(null, { status: 304, headers });
+  }
   const contentType =
     file.content_type.startsWith("text/") || file.content_type === "application/json"
       ? `${file.content_type}; charset=utf-8`
       : file.content_type;
-  const baseHeaders: Record<string, string> = {
-    "Content-Type": contentType,
-    ETag: etag,
-    "X-GameWars-Content-Sha256": file.sha256,
-    "Accept-Ranges": "bytes",
-    "Cache-Control": cacheControl,
-    "X-Content-Type-Options": "nosniff",
-    "Access-Control-Allow-Origin": "*",
-    "Cross-Origin-Resource-Policy": "cross-origin",
-  };
-  if (isPrivatePreview) {
-    baseHeaders["Referrer-Policy"] = "no-referrer";
-    baseHeaders["X-Robots-Tag"] = "noindex, nofollow";
-  }
-  if (file.content_type === "text/html" || file.content_type === "image/svg+xml") {
-    baseHeaders["Content-Security-Policy"] = gameSandboxCsp(origin);
-    baseHeaders["Referrer-Policy"] = "no-referrer";
-    baseHeaders["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()";
-  }
-  // HEAD 与 downloadRange 一致忽略 Range，仍按整块标签协商，避免命中后再查缓存或 R2。
-  if ((request.method === "HEAD" || !request.headers.has("range")) && ifNoneMatch(request, etag)) {
-    return notModified(baseHeaders);
-  }
-  const range = downloadRange(request, file.size, file.sha256.slice(0, 32));
+  const range = withRange ? downloadRange(request, file.size, tag) : null;
   // 播放器的 bytes=0- 等请求可能覆盖整块。对外仍是 206，内部复用完整 200 流和缓存键。
   const partial = range && range.length < file.size ? range : null;
   const shareable = file.size > 0 && file.size <= MAX_SHARED_BYTES;
@@ -232,19 +202,16 @@ async function respondWithGameBlob(
   const contentRange = range
     ? `bytes ${range.offset}-${range.offset + range.length - 1}/${file.size}`
     : null;
+  headers["Content-Type"] = contentType;
+  headers["Content-Length"] = String(range?.length ?? file.size);
+  if (contentRange) headers["Content-Range"] = contentRange;
   const response = (
     body: ReadableStream | ArrayBuffer | Uint8Array | null,
     cache?: "HIT" | "MISS",
-  ) =>
-    new Response(body, {
-      status: range ? 206 : 200,
-      headers: {
-        ...baseHeaders,
-        "Content-Length": String(range?.length ?? file.size),
-        ...(contentRange ? { "Content-Range": contentRange } : {}),
-        ...(cache ? { "X-GameWars-Blob-Cache": cache } : {}),
-      },
-    });
+  ) => {
+    if (cache) headers["X-GameWars-Blob-Cache"] = cache;
+    return new Response(body, { status: range ? 206 : 200, headers });
+  };
   const r2Key = `game-blobs/${file.sha256}`;
   const canUseEdgeBlobCache = allowEdgeBlobCache && file.size <= MAX_EDGE_CACHED_BLOB_BYTES;
   const edgeCache = canUseEdgeBlobCache ? defaultEdgeCache() : null;
@@ -260,20 +227,24 @@ async function respondWithGameBlob(
     const owner = allowEdgeBlobCache && !request.signal.aborted ? ctx : undefined;
     return response(null, await probeBlobHead(bucket, r2Key, file, edgeCache, owner));
   }
-  const blobCacheKey = edgeCache ? blobCacheRequest(file.sha256) : null;
+  let blobCacheKey: Request | undefined;
   let edgeBlobIgnoredRange = false;
+  const trackWrite = partial && !shareable && canJoin;
+  const before = trackWrite && lastWholeWrite(bucket, r2Key, file.size);
 
-  if (edgeCache && blobCacheKey) {
+  if (edgeCache) {
+    const url = blobCacheUrl(file.sha256);
     let sharedFailure: { error: unknown } | undefined;
     if (partial && file.size > 1024 * 1024) {
-      const pending = matchTail(bucket, r2Key, edgeCache, blobCacheKey, file.size, partial);
+      const pending = matchTail(bucket, r2Key, edgeCache, url, file.size, partial);
       if (pending) {
         const tail = await pending;
         if (tail) return response(tail, "HIT");
       }
     }
     // 跨界读取可能未命中已缓存的尾段，子窗先查尾段，再尝试加入同桶在途窗口。
-    if (!shareable && canJoin && !request.signal.aborted) {
+    // 小块也可能已有精确子窗；整读则保留预算恢复时由后到请求接手回填的路径。
+    if ((!shareable || partial) && canJoin && !request.signal.aborted) {
       const pending = joinPendingRead(bucket, r2Key, file.size, partial);
       if (pending) {
         let bytes: Awaited<typeof pending> | undefined;
@@ -288,10 +259,10 @@ async function respondWithGameBlob(
       }
     }
     const lookup = partial
-      ? new Request(blobCacheKey.url, {
+      ? new Request(url, {
           headers: { Range: `bytes=${partial.offset}-${partial.offset + partial.length - 1}` },
         })
-      : blobCacheKey;
+      : new Request(url);
     const hit = await edgeCache.match(lookup);
     const body = matchedBlobBody(hit, range?.length ?? file.size, partial ? contentRange : null);
     if (body) return response(body, "HIT");
@@ -309,10 +280,18 @@ async function respondWithGameBlob(
       const ready = pendingBlobPut(bucket, r2Key, file.size, partial);
       if (ready) return response(ready, "MISS");
     }
+    // 只有回填才需要不带 Range 的整块键。命中及加入在途读时不额外构造 Request。
+    blobCacheKey = partial ? new Request(url) : lookup;
   }
 
-  const canWarm = () =>
-    !warmingBlobs.has(file.sha256) && pendingCacheBytes + file.size <= MAX_EDGE_CACHED_BLOB_BYTES;
+  const canWarm = () => {
+    if (warmingBlobs.has(file.sha256) || pendingCacheBytes + file.size > MAX_EDGE_CACHED_BLOB_BYTES)
+      return false;
+    if (!trackWrite) return true;
+    // 查边缘和精确回源期间都可能有整读完成；失败时允许首个慢探测接手，不等整读。
+    const latest = lastWholeWrite(bucket, r2Key, file.size);
+    return (!latest || latest === before) && !hasPendingWhole(bucket, r2Key, file.size);
+  };
   const releaseWarm = () => {
     warmingBlobs.delete(file.sha256);
     pendingCacheBytes -= file.size;
@@ -329,7 +308,10 @@ async function respondWithGameBlob(
       pendingCacheBytes += file.size;
       ctx.waitUntil(
         read.bytes
-          .then((data) => edgeCache.put(blobCacheKey, cachedBody(data, file.size, contentType)))
+          .then((data) => {
+            read.state.ready = true;
+            return edgeCache.put(blobCacheKey, cachedBody(data, file.size, contentType));
+          })
           .catch(() => {})
           .finally(() => {
             read.release();
@@ -354,7 +336,7 @@ async function respondWithGameBlob(
   // 首窗与整块回填、后半段跳读与尾段回填共用一次读取。大窗只截流，不登记在途副本。
   if (
     partial &&
-    partial.length * 2 >= MIN_WARM_RANGE_BYTES &&
+    (file.size <= SMALL_BLOB_BYTES || partial.length * 2 >= MIN_WARM_RANGE_BYTES) &&
     file.size > MAX_SHARED_BYTES &&
     edgeCache &&
     blobCacheKey &&
@@ -364,8 +346,10 @@ async function respondWithGameBlob(
   ) {
     const joined = joinPrefix(bucket, r2Key, file.size, partial);
     if (joined) return response(await joined, "MISS");
+    // 中等块原本连两字节探测也会回填整块。仅从起点读取时合流，不让短跳读等待前段。
+    const startProbe = file.size <= SMALL_BLOB_BYTES && partial.offset === 0;
     const plan =
-      partial.length >= MIN_WARM_RANGE_BYTES &&
+      (startProbe || partial.length >= MIN_WARM_RANGE_BYTES) &&
       canWarm() &&
       prefixPlan(bucket, r2Key, file.size, partial);
     if (plan) {
@@ -373,20 +357,20 @@ async function respondWithGameBlob(
       pendingCacheBytes += file.size;
       try {
         const prepared =
-          plan === true
-            ? undefined
-            : prepareTail(ctx, bucket, r2Key, edgeCache, blobCacheKey, plan, partial);
+          plan.previous &&
+          prepareTail(ctx, bucket, r2Key, edgeCache, blobCacheKey, plan.previous, partial);
         const prefix = await openPrefix(
           ctx,
           bucket,
           r2Key,
           file.size,
           partial,
+          plan.start,
           request.signal,
           prepared,
         );
         const result = response(prefix.readable, "MISS");
-        const span = { size: file.size, start: partial.offset };
+        const span = { size: file.size, start: plan.start };
         const put =
           prefix.cacheBody &&
           Promise.resolve(prefix.cacheBody).then((body) =>
@@ -483,6 +467,7 @@ async function respondWithGameBlob(
 
 export async function streamPublishedGameFile(
   request: Request,
+  url: URL,
   db: D1Database,
   bucket: R2Bucket,
   pubId: string,
@@ -490,11 +475,12 @@ export async function streamPublishedGameFile(
   ctx?: ExecutionContext,
 ): Promise<Response> {
   const file = await publishedFile(db, pubId, safeGamePath(rawPath));
-  return respondWithGameBlob(request, bucket, file, "public, no-cache", true, ctx);
+  return respondWithGameBlob(request, url, bucket, file, "public", ctx);
 }
 
 export async function streamPreviewGameFile(
   request: Request,
+  url: URL,
   db: D1Database,
   bucket: R2Bucket,
   ticket: string,
@@ -515,5 +501,5 @@ export async function streamPreviewGameFile(
     .bind(cleanPath, ticketHash, Date.now())
     .first<{ sha256: string; size: number; content_type: string }>();
   if (!file) throw new HttpError(404, "NOT_FOUND");
-  return respondWithGameBlob(request, bucket, file, "private, no-store", false, undefined, true);
+  return respondWithGameBlob(request, url, bucket, file, "preview");
 }
