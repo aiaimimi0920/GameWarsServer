@@ -68,13 +68,18 @@ export async function getGameSave(
   gameId: string,
   slot: string,
   known: string | null,
+  acceptDelta: boolean,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
+  let knownRevision = 0;
+  let knownDigest: string | undefined;
   if (known !== null) {
-    const match = /^([1-9]\d{0,15}):[0-9a-f]{64}$/.exec(known);
+    const match = /^([1-9]\d{0,15}):([0-9a-f]{64})$/.exec(known);
     if (!match || !Number.isSafeInteger(Number(match[1]))) {
       throw new HttpError(400, "INVALID_SAVE_HINT");
     }
+    knownRevision = Number(match[1]);
+    knownDigest = match[2];
   }
   let row: {
     slot: string;
@@ -101,8 +106,22 @@ export async function getGameSave(
     return json({ slot, revision: 0, size: 0, sha256: null, clientPlatform: null, data: null });
   }
   // 仅协商当前身份和槽位的进度，不能按 revision 单独命中（删档重建会复用版本号）。
-  if (known !== null && known === `${row.revision}:${row.sha256}`) {
+  const sameContent = knownDigest !== undefined && knownDigest === row.sha256;
+  if (sameContent && knownRevision === row.revision) {
     return new Response(null, { status: 204, headers: { "Cache-Control": "private, no-store" } });
+  }
+  // 跨设备续存只推进版本。和 204 一样，仅确认 D1 基线，客户端须校验本地正文再复用。
+  if (acceptDelta && sameContent && row.revision > knownRevision) {
+    const response = json({
+      slot: row.slot,
+      revision: row.revision,
+      size: row.size,
+      sha256: row.sha256,
+      clientPlatform: row.client_platform,
+    });
+    response.headers.set("X-GameWars-Save-Delta", "1");
+    response.headers.set("Cache-Control", "private, no-store");
+    return response;
   }
   const obj = await bucket.get(row.object_key);
   if (!obj) throw new HttpError(409, "SAVE_OBJECT_MISSING");

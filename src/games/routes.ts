@@ -114,6 +114,7 @@ export async function authenticatedGameRoutes(
         gameId,
         slot,
         request.headers.get("X-GameWars-Known-Save"),
+        request.headers.get("X-GameWars-Save-Delta") === "1",
       );
     }
     if (method === "PUT") {
