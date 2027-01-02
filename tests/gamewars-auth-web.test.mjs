@@ -52,6 +52,27 @@ test("内置 Web 静态资源 ETag/304、CSP 护栏、IPv6 /64 限流与 CI 秘�
       "public, max-age=31536000, immutable",
     );
 
+    // 不同版本查询共用实际字节和强标签，但每次独立生成缓存策略和请求 ID。
+    const tag = `"${createHash("sha256").update(bridgeJs.body).digest("hex").slice(0, 32)}"`;
+    assert.equal(bridgeJs.headers.get("etag"), tag);
+    assert.equal(fingerprintedJs.headers.get("etag"), tag);
+    assert.equal(fingerprintedJs.body, bridgeJs.body);
+    const [headJs, unchangedJs, plainJs] = await Promise.all([
+      f.request("HEAD", "/game-bridge.client.js?v=2", undefined, { token: null }),
+      f.request("GET", "/game-bridge.client.js?v=3", undefined, {
+        token: null,
+        headers: { "if-none-match": tag },
+      }),
+      f.request("GET", "/game-bridge.client.js", undefined, { token: null }),
+    ]);
+    assert.equal(headJs.status, 200);
+    assert.equal(headJs.headers.get("etag"), tag);
+    assert.equal(unchangedJs.status, 304);
+    assert.equal(unchangedJs.body, "");
+    assert.equal(plainJs.body, bridgeJs.body);
+    assert.match(plainJs.headers.get("cache-control"), /max-age=300,/);
+    assert.notEqual(plainJs.headers.get("x-request-id"), bridgeJs.headers.get("x-request-id"));
+
     // 同一 IPv6 /64 子网下轮换后缀仍共享限流配额
     for (const suffix of ["1", "2", "3"]) {
       const ok = await f.request("GET", "/v1/games/feed?limit=1", undefined, {

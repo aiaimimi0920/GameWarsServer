@@ -30,7 +30,9 @@ const assets: Record<string, [string, string]> = {
 export const WEB_CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self' https://auth.aiaimimi.com; frame-ancestors 'none'";
 
-const etags = new Map<string, Promise<string>>();
+// 只按打包时固定的资源路径缓存，查询参数不能增加条目。正文和强标签共用一次 UTF-8 编码。
+const encoder = new TextEncoder();
+const encoded = new Map<string, { bytes: Uint8Array; etag: Promise<string> }>();
 
 export function webCacheControl(pathname: string, versioned = false): string {
   if (pathname === "/" || pathname === "/workspace") {
@@ -45,21 +47,26 @@ export async function webRoutes(request: Request, url: URL): Promise<Response | 
   const { pathname } = url;
   const asset = assets[pathname];
   if (!asset || !["GET", "HEAD"].includes(request.method)) return null;
-  let pendingEtag = etags.get(pathname);
-  if (!pendingEtag) {
-    pendingEtag = etagOf(asset[0]);
-    etags.set(pathname, pendingEtag);
+  let cached = encoded.get(pathname);
+  if (!cached) {
+    const bytes = encoder.encode(asset[0]);
+    const etag = etagOf(bytes).catch((error) => {
+      encoded.delete(pathname);
+      throw error;
+    });
+    cached = { bytes, etag };
+    encoded.set(pathname, cached);
   }
-  const etag = await pendingEtag;
+  const etag = await cached.etag;
   const headers = {
     "Content-Type": `${asset[1]}; charset=utf-8`,
     ETag: etag,
-    "Cache-Control": webCacheControl(pathname, url.searchParams.has("v")),
+    "Cache-Control": webCacheControl(pathname, url.search !== "" && url.searchParams.has("v")),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
     "Content-Security-Policy": WEB_CSP,
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
   };
   if (ifNoneMatch(request, etag)) return notModified(headers);
-  return new Response(request.method === "HEAD" ? null : asset[0], { headers });
+  return new Response(request.method === "HEAD" ? null : cached.bytes, { headers });
 }
