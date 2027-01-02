@@ -109,6 +109,23 @@ test("已同步存档按账号、槽位、版本和摘要协商，命中不读�
         }),
         env,
       );
+    const view = `${path}?view=revision`;
+    const baseline = await worker.fetch(
+      new Request(`https://gamewars.test${view}`, {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      env,
+    );
+    assert.equal(baseline.status, 200);
+    assert.equal(baseline.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await baseline.json(), { slot: "progress", revision: 1 });
+    assert.equal(reads, 0);
+    assert.equal(stats.prepareSql.length, 1);
+    stats.prepareSql.length = 0;
+    assert.equal((await f.request("GET", view, undefined, { token: null })).status, 401);
+    assert.equal((await f.request("GET", view, undefined, { headers })).status, 400);
+    const other = await f.request("GET", view, undefined, { principal: "user:bob" });
+    assert.deepEqual(other.body, { slot: "progress", revision: 0 });
     const hit = await get(hint);
     assert.equal(hit.status, 204);
     assert.equal(hit.body, null);

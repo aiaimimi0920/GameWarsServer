@@ -177,6 +177,7 @@ test("启动只读一次当前身份的 progress，空档、失败、换号与�
     await send();
     assert.deepEqual(init().initialSave, existing.data);
     assert.equal(init().initialSaveSlot, "progress");
+    const sessionId = init().sessionId;
     const write = send("gamewars:save", {
       reqId: "write",
       sessionId: init().sessionId,
@@ -186,6 +187,36 @@ test("启动只读一次当前身份的 progress，空档、失败、换号与�
     assert.equal(JSON.parse(requests.at(-1).options.body).expectedRevision, 4);
     requests.at(-1).finish({ revision: 5 });
     await write;
+    const save = () => send("gamewars:save", { reqId: "save", sessionId, slot: "other", data: 9 });
+    const invalid = save();
+    assert.equal(requests.at(-1).url, "/v1/me/games/g/saves/other?view=revision");
+    requests.at(-1).finish(existing);
+    await invalid;
+    assert.equal(messages.at(-1).error, "INVALID_SAVE_REVISION");
+    for (const reply of [
+      { slot: "other", revision: 7 },
+      { slot: "other", revision: 8, data: 1 },
+    ]) {
+      const pending = save();
+      assert.equal(requests.at(-1).url, "/v1/me/games/g/saves/other?view=revision");
+      requests.at(-1).finish(reply);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(requests.at(-1).url, "/v1/me/games/g/saves/other");
+      assert.equal(JSON.parse(requests.at(-1).options.body).expectedRevision, reply.revision);
+      if (reply.revision === 7) requests.at(-1).finish({ error: "SAVE_REVISION_CONFLICT" }, 409);
+      else requests.at(-1).finish({ revision: 9 });
+      await pending;
+    }
+    const cached = save();
+    assert.equal(JSON.parse(requests.at(-1).options.body).expectedRevision, 9);
+    requests.at(-1).finish({ revision: 10 });
+    await cached;
+    const stale = send("gamewars:save", { reqId: "stale", sessionId, slot: "late", data: 8 });
+    const beforeSwitch = requests.length;
+    requests.at(-1).finish({ slot: "late", revision: 3 });
+    setSession("c".repeat(64));
+    await stale;
+    assert.equal(requests.length, beforeSwitch, "切换账号后不使用旧版本发起写入");
     const count = requests.length;
     active.allowCloudSave = false;
     start();

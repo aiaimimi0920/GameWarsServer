@@ -115,6 +115,7 @@ export async function authenticatedGameRoutes(
         slot,
         request.headers.get("X-GameWars-Known-Save"),
         request.headers.get("X-GameWars-Save-Delta") === "1",
+        url.search === "?view=revision",
       );
     }
     if (method === "PUT") {

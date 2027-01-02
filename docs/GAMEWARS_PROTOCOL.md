@@ -59,7 +59,7 @@ Web 短片流停留 220 ms 后最多并发预热两个文件。横滑时复用�
 | `POST /v1/game-versions/:verId/publish` | Owner | 发布已批准版本并刷新边缘缓存 |
 | `POST /v1/game-publications/:pubId/unlist` | Owner | 即时下架并清理边缘缓存 |
 | `GET /v1/me/games/:gameId/saves` | NAccount | 列出当前账号在该游戏下的云存档槽（最多 16 槽） |
-| `GET \| PUT /v1/me/games/:gameId/saves/:slot` | NAccount | 跨端 CAS 云存档读写（冲突返回 `409 SAVE_REVISION_CONFLICT`）。相同进度续存仅在原槽的 R2 长度与 SHA-256 复核通过后复用对象；仍按旧版本及对象键原子更新版本、平台和时间。缺失或校验不符则重新写入。 |
+| `GET \| PUT /v1/me/games/:gameId/saves/:slot` | NAccount | 跨端 CAS 云存档读写（冲突返回 `409 SAVE_REVISION_CONFLICT`）。首次写入前若缺少版本号，可用 `GET ?view=revision` 仅读取当前账号的 `{slot, revision}`（空槽为 0），不读取 R2，不与条件读档头混用。旧服务可能返回完整存档。相同进度续存仅在原槽的 R2 长度与 SHA-256 复核通过后复用对象；仍按旧版本及对象键原子更新版本、平台和时间。缺失或校验不符则重新写入。 |
 | `DELETE /v1/me/games/:gameId/saves/:slot` | NAccount | 按当前账号、游戏、槽位原子删除，可选 `?expectedRevision=<n>` CAS 保护。仅清理删除语句返回的 R2 对象；CAS 未命中才另查当前版本并返回 409。 |
 | `GET /v1/me/games/:pubId/social` | NAccount | 读取作品社交计数（含 `followerCount`）及本人喜欢/收藏/关注状态 |
 | `PUT /v1/me/games/:pubId/social/:kind` | NAccount | 幂等切换 `like` / `bookmark` / `follow` |

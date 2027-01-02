@@ -310,28 +310,26 @@ export function attachGameWarsHostBridge({ getSession, onReady, onSaveSynced }) 
       const mapKey = `${gameId}:${slot}`;
       try {
         if (allowCloudSave && gameId && connected()) {
-          if (!saveRevisions.has(mapKey)) {
-            const cur = await api(`/v1/me/games/${gameId}/saves/${encodeURIComponent(slot)}`);
-            saveRevisions.set(mapKey, cur.revision || 0);
+          const reqId = data.reqId;
+          const path = `/v1/me/games/${gameId}/saves/${encodeURIComponent(slot)}`;
+          const identity = identityGeneration();
+          let expectedRevision = saveRevisions.get(mapKey);
+          if (expectedRevision === undefined) {
+            const cur = await api(`${path}?view=revision`);
+            if (identity !== identityGeneration() || sessionId !== boundSessionId) return;
+            if (cur.slot !== slot || !Number.isSafeInteger(cur.revision) || cur.revision < 0)
+              throw new Error("INVALID_SAVE_REVISION");
+            expectedRevision = cur.revision;
+            saveRevisions.set(mapKey, expectedRevision);
           }
-          // 冲突时由下方统一清除版本，下次显式操作再读取，避免立即回读后又丢弃。
-          const saved = await api(`/v1/me/games/${gameId}/saves/${encodeURIComponent(slot)}`, {
+          const saved = await api(path, {
             method: "PUT",
-            body: {
-              expectedRevision: saveRevisions.get(mapKey) || 0,
-              clientPlatform: "web",
-              data: data.data,
-            },
+            body: { expectedRevision, clientPlatform: "web", data: data.data },
           });
+          if (identity !== identityGeneration()) return;
           saveRevisions.set(mapKey, saved.revision);
           onSaveSynced?.(slot, saved.revision);
-          reply({
-            type: "gamewars:save:ack",
-            reqId: data.reqId,
-            ok: true,
-            slot,
-            revision: saved.revision,
-          });
+          reply({ type: "gamewars:save:ack", reqId, ok: true, slot, revision: saved.revision });
         } else {
           const cur = guestSaves.get(mapKey) || { revision: 0 };
           const next = { revision: cur.revision + 1, data: data.data, updatedAt: Date.now() };

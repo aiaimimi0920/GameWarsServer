@@ -69,8 +69,23 @@ export async function getGameSave(
   slot: string,
   known: string | null,
   acceptDelta: boolean,
+  revisionOnly: boolean,
 ): Promise<Response> {
   if (!SLOT_RE.test(slot)) throw new HttpError(400, "INVALID_SAVE_SLOT");
+  // 首次盲写只需要当前槽的 CAS 基线。读档和摘要协商仍走完整校验路径。
+  if (revisionOnly) {
+    if (known !== null || acceptDelta) throw new HttpError(400, "INVALID_SAVE_HINT");
+    try {
+      const row = await db
+        .prepare("SELECT revision FROM game_saves WHERE principal = ? AND game_id = ? AND slot = ?")
+        .bind(principal, gameId, slot)
+        .first<{ revision: number }>();
+      return json({ slot, revision: row?.revision ?? 0 });
+    } catch (error) {
+      if (isMissingGamesTable(error)) throw new HttpError(503, "SERVICE_UNAVAILABLE");
+      throw error;
+    }
+  }
   let knownRevision = 0;
   let knownDigest: string | undefined;
   if (known !== null) {
